@@ -1,0 +1,97 @@
+name: FinAgent private builder preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      admin_ssh_public_key:
+        description: "Public key for the retained, protected builder SSH key pair; never paste a private key"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: finagent-private-builder-preview-dev
+  cancel-in-progress: false
+
+jobs:
+  verify-dev:
+    name: Verify the existing dev protection
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require the repository default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REPOSITORY,,}" != "akshata29/agents" || -z "$DEFAULT_BRANCH" ||
+                "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Run this preview only from the approved repository and reviewed default branch."
+            exit 1
+          fi
+      - name: Require an existing dev environment with reviewers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          reviewers="$(gh api "repos/$GITHUB_REPOSITORY/environments/dev" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]? | select(.reviewer != null)] | length')"
+          if ! [[ "$reviewers" =~ ^[1-9][0-9]*$ ]]; then
+            echo "The existing dev environment must have at least one required reviewer."
+            exit 1
+          fi
+
+  what-if:
+    name: Protected dev what-if only
+    needs: verify-dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: dev
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Recheck dev protection before Azure login
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          reviewers="$(gh api "repos/$GITHUB_REPOSITORY/environments/dev" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]? | select(.reviewer != null)] | length')"
+          if ! [[ "$reviewers" =~ ^[1-9][0-9]*$ ]]; then
+            echo "The dev environment no longer has a required reviewer; stopping."
+            exit 1
+          fi
+      - name: Check out the reviewed default branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Run offline preview contract tests
+        run: python -m unittest discover -s scripts/finagent_builder -p 'test_*.py' -v
+      - name: Check approved OIDC target
+        env:
+          CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+          if [[ "${CLIENT_ID,,}" != "da5534af-12ec-4a0f-be15-fb80570eab53" ||
+                "${TENANT_ID,,}" != "383601bd-db78-410c-b140-e9419c1445e6" ||
+                "${SUBSCRIPTION_ID,,}" != "70f564fd-50b0-429b-b9ef-45b4eb923071" ]]; then
+            echo "The existing Azure OIDC variables do not match the approved dev target."
+            exit 1
+          fi
+      - name: Sign in with existing keyless OIDC
+        uses: azure/login@8c334a195cbb38e46038007b304988d888bf676a
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Run read-only incremental what-if
+        env:
+          FINAGENT_BUILDER_SSH_PUBLIC_KEY: ${{ inputs.admin_ssh_public_key }}
+        run: python scripts/finagent_builder/preview.py

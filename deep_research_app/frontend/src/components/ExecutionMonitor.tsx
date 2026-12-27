@@ -235,7 +235,11 @@ export default function ExecutionMonitor({ executionId }: ExecutionMonitorProps)
               <div>
                 <p className="text-xs text-slate-500 uppercase tracking-wide mb-1">Execution Mode</p>
                 <p className="text-sm font-medium text-white">
-                  {status.metadata?.execution_mode === 'workflow' ? '🔄 Workflow Engine' : '⚙️ Code-Based'}
+                  {status.metadata?.execution_mode === 'code'
+                    ? '⚙️ Code-Based'
+                    : status.metadata?.execution_mode === 'maf-workflow'
+                      ? '🔗 MAF Workflow'
+                      : '🔄 Research Workflow'}
                 </p>
                 <p className="text-xs text-slate-400 mt-0.5">{status.metadata?.workflow_engine || 'N/A'}</p>
               </div>

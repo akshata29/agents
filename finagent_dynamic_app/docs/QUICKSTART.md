@@ -1,83 +1,86 @@
-# Quickstart
-
-Bring the FinAgent Dynamic App online locally and complete your first financial research workflow.
+# FinAgent local quickstart
 
 ## Prerequisites
 
-- Windows, macOS, or Linux workstation
-- Python 3.11+
-- Node.js 18+
-- Azure OpenAI resource with a GPT-4o deployment
-- Financial Modeling Prep (FMP) API key
-- Optional: Azure Cosmos DB and Application Insights instances for persistence and telemetry
+- Python 3.11+, Node.js, Azure CLI, and access to the configured model gateway.
+- A pre-created Cosmos database and state container, an Entra data-plane role, and
+  an organization-approved network path from the workstation to the account.
+- An Entra web API registration exposing `access_as_user`, and permission to use
+  that delegated scope. A third-party FMP key is needed for FMP-backed research.
 
-## 1. Backend Setup
+The backend's `/health` endpoint reports startup only; it does not test Cosmos.
+The existing Yahoo MCP server is a legacy integration, not the planned authenticated
+MCP replacement. Some FMP features, such as transcripts, require a provider entitlement.
+
+## Configure and install
+
+From the repository root, create a Python environment if you do not already have one:
 
 ```powershell
-cd finagent_dynamic_app/backend
+cd .\finagent_dynamic_app\backend
 python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-copy .env.template .env
-
-# edit .env and provide at minimum:
-#   AZURE_OPENAI_ENDPOINT / KEY / DEPLOYMENT / API_VERSION
-#   AZURE_OPENAI_CHAT_DEPLOYMENT_NAME
-#   FMP_API_KEY
-#   YAHOO_FINANCE_ENABLED=true and YAHOO_FINANCE_MCP_URL
-#   COSMOS_DB_* (or comment if running without persistence)
-uvicorn app.main:app --reload --port 8000
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -c constraints-local-maf128.txt
+if (-not (Test-Path .env)) { Copy-Item .env.template .env }
 ```
 
-Backend is ready when Uvicorn reports `http://0.0.0.0:8000`.
+Set these values in `backend\.env` without copying secrets into source control:
 
-## 2. Yahoo Finance MCP Server
+- `AZURE_TENANT_ID` and `AZURE_AUTH_CLIENT_ID`: the tenant and web API registration.
+- `APIM_GATEWAY_URL` and `APIM_AUDIENCE_SCOPE`, or `AZURE_AI_PROJECT_ENDPOINT`;
+  configure the `MODEL_*` aliases for the available deployments.
+- `COSMOSDB_ENDPOINT`, `COSMOS_DB_DATABASE`, `COSMOS_DB_CONTAINER`, and
+  `ACCELERATOR_STATE_CONTAINER`. The last is the write container; a different
+  `COSMOS_DB_CONTAINER` is treated as a read-only legacy fallback.
+- `FMP_API_KEY` for the third-party financial provider. In Azure, use an approved
+  Key Vault reference rather than a plaintext application setting.
+- Optionally `WEB_PUBSUB_ENDPOINT`; chat falls back to persisted-status polling
+  if realtime access is unavailable.
 
-Open a new terminal so the backend keeps running.
-
-```powershell
-cd finagent_dynamic_app/backend/mcp_servers
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-python start_server.py
-```
-
-By default the server streams from `http://localhost:8001/sse`. Keep this running while the backend executes MCP-enabled steps.
-
-## 3. Frontend Setup
-
-Use another terminal session for the frontend dev server.
+The local constraints use MAF core 1.28 but retain OpenAI SDK 3.66 because the
+planned 3.71 target was unavailable from the configured feed. They are a local
+verification baseline, not a production dependency-gate pass.
 
 ```powershell
-cd finagent_dynamic_app/frontend
+cd ..\frontend
 npm install
-echo "VITE_API_BASE_URL=http://localhost:8000" > .env
-npm run dev -- --port 5173
+az login
 ```
 
-Open `http://localhost:5173` to launch the dashboard. Live reload keeps the UI in sync as you iterate.
+## Start
 
-## 4. Run Your First Research Session
+From `finagent_dynamic_app`:
 
-1. Enter a research objective such as `Build a bull/bear case for MSFT`.
-2. Choose the scope (Company, SEC, Earnings, Fundamentals, Technicals) and keep Sequential execution for the first run.
-3. Approve the generated plan so the orchestrator can execute agents.
-4. Watch the execution monitor for live updates and review agent outputs.
-5. Download the equity brief or inspect the session history view.
+```powershell
+pwsh .\dev.ps1
+```
+
+The frontend launcher opens a private local session in your browser. The local
+frontend uses the signed-in Azure CLI identity to obtain a delegated token
+server-side and forwards it only to the loopback backend. A per-launch session
+capability and same-origin checks protect the bridge; the backend verifies the
+Entra token, which is not sent to browser JavaScript. Each backend connection is
+authenticated with a per-launch challenge before the bridge forwards a token.
+Use this mode only on a trusted workstation. Start the stack with `dev.ps1`;
+independently started local-cli frontend and backend processes do not share the
+required launch identity and fail closed.
+
+The UI reports backend startup and Entra sign-in separately. Submit a research
+objective and approve its steps only after required services are reachable.
 
 ## Troubleshooting
 
-- **Azure OpenAI errors** → Confirm endpoint URL, deployment name, and API version match your resource; ensure quota remains.
-- **FMP or SEC data issues** → Verify `FMP_API_KEY`, optional `SEC_API_KEY`, and respect FMP rate limits (250 calls/day on the free tier).
-- **Cosmos DB connection failures** → Supply `COSMOS_DB_KEY` (or Managed Identity settings) and allow your IP through Cosmos firewall rules.
-- **MCP requests hang** → Restart `backend/mcp_servers` process and confirm `YAHOO_FINANCE_MCP_URL` aligns with the running port.
-- **Frontend cannot reach backend** → Check that both services run, ports 8000/5173 are free, and `VITE_API_BASE_URL` matches.
+- **Sign-in unavailable:** run `az login`, verify `AZURE_TENANT_ID` and
+  `AZURE_AUTH_CLIENT_ID`, and confirm delegated scope consent. The local scope
+  defaults to `api://<client-id>/access_as_user`; an explicitly configured
+  `FINAGENT_LOCAL_AUTH_SCOPE` can select another delegated scope.
+- **Tasks unavailable or plan creation fails:** verify the Cosmos data-plane
+  role and the organization-approved network route. If policy disables public
+  access, the policy/network owner must authorize a compliant path or exception.
+- **FMP HTTP 402/403:** check provider subscription and endpoint entitlement;
+  missing transcripts or data are reported as unavailable, not invented.
+- **Realtime unavailable:** chat can poll actual persisted state, but Web PubSub
+  itself remains unavailable until its network and identity access are fixed.
+- **Model calls fail:** check the gateway scope, model aliases, identity roles,
+  and deployment quota.
 
-## Next Steps
-
-- Review [SYNTHESIS_AGENT_PATTERN.md](SYNTHESIS_AGENT_PATTERN.md) to understand how synthesis agents consume session context.
-- Explore [scripts/dev.ps1](../scripts/dev.ps1) for a single command workflow that launches backend, frontend, and MCP server together.
-- Enable telemetry by setting `APPLICATIONINSIGHTS_CONNECTION_STRING` to capture orchestrator traces in Azure.
-
-Happy researching!
+No local mock, startup check, or individual provider call is an end-to-end pass.

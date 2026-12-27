@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { TrendingUp } from 'lucide-react';
 import { TaskList } from './components/TaskList';
 import { TaskInput } from './components/TaskInput';
 import { PlanView } from './components/PlanView';
 import { UserHistory } from './components/UserHistory';
-import { apiClient, Plan } from './lib/api';
+import { IQResearch } from './components/IQResearch';
+import { apiClient, apiErrorMessage, Plan } from './lib/api';
 import { ChatFab } from './chat/ChatFab';
 import './App.css';
 
@@ -32,24 +33,37 @@ function AppContent() {
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [isCreatingPlan, setIsCreatingPlan] = useState(false);
-  const [view, setView] = useState<'new' | 'detail' | 'history'>('new');
+  const [view, setView] = useState<'new' | 'detail' | 'history' | 'iq'>('new');
+  const [error, setError] = useState<string | null>(null);
+  const health = useQuery({
+    queryKey: ['backend-health'],
+    queryFn: () => apiClient.healthCheck(),
+    refetchInterval: 30000,
+    retry: false,
+  });
+  const identity = useQuery({
+    queryKey: ['current-user'],
+    queryFn: () => apiClient.currentUser(),
+    refetchInterval: 30000,
+    retry: false,
+  });
 
   const handleTaskSelect = async (sessionId: string, planId: string) => {
-    setSelectedSession(sessionId);
-    setSelectedPlanId(planId);
-    setView('detail');
-    
-    // Fetch plan details
+    setError(null);
     try {
       const planData = await apiClient.getPlan(sessionId, planId);
       setPlan(planData);
+      setSelectedSession(sessionId);
+      setSelectedPlanId(planId);
+      setView('detail');
     } catch (err) {
-      console.error('Failed to fetch plan:', err);
+      setError(apiErrorMessage(err, 'Could not load the research plan.'));
     }
   };
 
   const handleCreatePlan = async (objective: string, ticker?: string) => {
     setIsCreatingPlan(true);
+    setError(null);
     
     try {
       const inputTask = {
@@ -63,10 +77,10 @@ function AppContent() {
       setSelectedSession(newPlan.session_id);
       setSelectedPlanId(newPlan.id);
       setView('detail');
-      
-      // Refresh task list (will happen automatically via react-query)
+      return true;
     } catch (err) {
-      console.error('Failed to create plan:', err);
+      setError(apiErrorMessage(err, 'Could not create the plan. Check service access and backend logs.'));
+      return false;
     } finally {
       setIsCreatingPlan(false);
     }
@@ -76,6 +90,7 @@ function AppContent() {
     setPlan(null);
     setSelectedSession(null);
     setSelectedPlanId(null);
+    setError(null);
     setView('new');
   };
 
@@ -86,7 +101,7 @@ function AppContent() {
       const updatedPlan = await apiClient.getPlan(selectedSession, selectedPlanId);
       setPlan(updatedPlan);
     } catch (err) {
-      console.error('Failed to refresh plan:', err);
+      setError(apiErrorMessage(err, 'Could not refresh the research plan.'));
     }
   };
 
@@ -108,8 +123,16 @@ function AppContent() {
               </div>
             </div>
             <div className="flex items-center space-x-2 text-sm">
-              <div className="px-3 py-1 bg-green-500/20 text-green-400 rounded-full">
-                System Operational
+              <div className="px-3 py-1 bg-slate-700 text-slate-200 rounded-full">
+                {identity.isLoading ? 'Checking sign-in' : identity.isError ? 'Sign-in unavailable' :
+                  identity.data?.identity_assurance === 'entra_jwt_validated' ? 'Signed in with Entra' :
+                    'Unverified development identity'}
+              </div>
+              <div
+                className="px-3 py-1 bg-slate-700 text-slate-200 rounded-full"
+                title="This only checks backend startup, not its downstream services."
+              >
+                {health.isLoading ? 'Checking backend' : health.isError ? 'Backend unavailable' : 'Backend started'}
               </div>
             </div>
           </div>
@@ -151,6 +174,16 @@ function AppContent() {
             >
               History
             </button>
+            <button
+              onClick={() => setView('iq')}
+              className={`px-6 py-3 font-medium transition-colors ${
+                view === 'iq'
+                  ? 'text-primary-400 border-b-2 border-primary-400'
+                  : 'text-slate-400 hover:text-slate-300'
+              }`}
+            >
+              IQ Sources
+            </button>
           </div>
         </div>
       </div>
@@ -168,6 +201,11 @@ function AppContent() {
         {/* Center/Right Panel - Main Content Area with Right Output Panel */}
         <div className="flex-1 flex overflow-hidden">
           <div className="flex-1 overflow-y-auto bg-slate-900 p-6">
+            {error && (
+              <div role="alert" className="mb-4 rounded border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-200">
+                {error}
+              </div>
+            )}
             {view === 'new' && (
               <TaskInput
                 onSubmit={handleCreatePlan}
@@ -180,29 +218,58 @@ function AppContent() {
                 <UserHistory onSelectTask={handleTaskSelect} />
               </div>
             )}
+            {view === 'iq' && <IQResearch />}
             
             {view === 'detail' && plan && (
               <div className="h-full">
                 <PlanView
                   plan={plan}
+                  onDecidePlan={async (approved) => {
+                    setError(null);
+                    try {
+                      const updated = await apiClient.approvePlan({
+                        session_id: plan.session_id,
+                        plan_id: plan.id,
+                        approved,
+                        approval_hash: plan.plan_approval_hash,
+                      });
+                      setPlan(updated);
+                    } catch (err) {
+                      setError(apiErrorMessage(err, 'Could not record the plan decision.'));
+                    }
+                  }}
                   onApprove={async (stepId) => {
-                    await apiClient.approveStep({
-                      session_id: plan.session_id,
-                      plan_id: plan.id,
-                      step_id: stepId,
-                      approved: true
-                    });
-                    await refreshPlan();
+                    setError(null);
+                    try {
+                      const result = await apiClient.approveStep({
+                        session_id: plan.session_id,
+                        plan_id: plan.id,
+                        step_id: stepId,
+                        approved: true,
+                        approval_hash: plan.steps.find(step => step.id === stepId)?.approval_hash ?? ''
+                      });
+                      if (!result.success) setError('The step could not be completed. Review its status and backend logs.');
+                      await refreshPlan();
+                    } catch (err) {
+                      setError(apiErrorMessage(err, 'Could not approve the step.'));
+                    }
                   }}
                   onReject={async (stepId, reason) => {
-                    await apiClient.approveStep({
-                      session_id: plan.session_id,
-                      plan_id: plan.id,
-                      step_id: stepId,
-                      approved: false,
-                      human_feedback: reason
-                    });
-                    await refreshPlan();
+                    setError(null);
+                    try {
+                      const result = await apiClient.approveStep({
+                        session_id: plan.session_id,
+                        plan_id: plan.id,
+                        step_id: stepId,
+                        approved: false,
+                        human_feedback: reason,
+                        approval_hash: plan.steps.find(step => step.id === stepId)?.approval_hash ?? ''
+                      });
+                      if (!result.success) setError('The step could not be rejected. Review its status and backend logs.');
+                      await refreshPlan();
+                    } catch (err) {
+                      setError(apiErrorMessage(err, 'Could not reject the step.'));
+                    }
                   }}
                   onRefreshPlan={refreshPlan}
                   isExecuting={false}

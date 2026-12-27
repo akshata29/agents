@@ -1,39 +1,63 @@
 """
 FastAPI Backend for Agent Patterns Frontend
 
-This provides REST API endpoints for the React frontend to interact with
-the Microsoft Agent Framework patterns.
+REST API used by the React frontend to run the Microsoft Agent Framework (GA) orchestration patterns.
+
+* Identity: Entra bearer JWT validated against the tenant JWKS (``accelerator_common.identity``). The
+  ``x-ms-client-principal*`` headers are never trusted. A dev-only sample user is available only when
+  ``ENVIRONMENT=development`` and ``ALLOW_DEV_SAMPLE_USER=true``.
+* Persistence: keyless ``accelerator_common.persistence.CosmosStore`` through ``PatternRepository``.
+* Telemetry: ``accelerator_common.observability.configure_accelerator_observability``.
+* No simulated / canned fallbacks: a pattern that fails is reported as ``failed`` with its real error.
 """
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+import logging
+import os
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from dotenv import load_dotenv
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from typing import Dict, List, Optional, Any
-import asyncio
-import uuid
-import time
-import os
-import logging
-from pathlib import Path
-from dotenv import load_dotenv
-from datetime import datetime
-import json
 
-# Configure logging
+from accelerator_common.foundry import ModelAliasResolver
+from accelerator_common.identity import (
+    AuthenticationError,
+    EasyAuthConfig,
+    Principal,
+    authenticate_headers,
+    build_async_credential,
+    build_jwks_client,
+)
+from accelerator_common.persistence import CosmosStore
+from accelerator_common.settings import get_settings
+
+from common.runtime import init_observability
+from persistence.pattern_repository import PatternRepository
+from persistence.persistence_models import PatternExecution, PatternSession
+from sequential.sequential import run_sequential_orchestration
+from concurrent_pattern.concurrent import run_concurrent_orchestration
+from group_chat.group_chat import run_group_chat_orchestration
+from handoff.handoff import run_handoff_orchestration
+from magentic.magentic import run_magentic_orchestration
+from react.react import run_deep_research_orchestration
+
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler('patterns_api.log')
-    ]
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    handlers=[logging.StreamHandler()],
 )
 logger = logging.getLogger(__name__)
 
-# Load environment variables from .env file
-load_dotenv()
-logger.info("Environment variables loaded")
+# Local convenience only: process environment always wins.
+load_dotenv(override=False)
 
 
 def _resolve_frontend_dist_path() -> Optional[Path]:
@@ -50,7 +74,7 @@ def _resolve_frontend_dist_path() -> Optional[Path]:
         candidates.append(parent / "frontend" / "dist")
         candidates.append(parent / "static")
 
-    seen: set[str] = set()
+    seen: set = set()
     for candidate in candidates:
         resolved = candidate.resolve(strict=False)
         key = str(resolved)
@@ -69,27 +93,18 @@ if FRONTEND_DIST_DIR:
 else:
     logger.warning("Patterns frontend dist directory not found; falling back to API-only responses")
 
-# Import authentication
-from auth.auth_utils import get_authenticated_user_details
 
-# Import persistence layer
-from persistence.cosmos_memory import CosmosMemoryStore
-from persistence.persistence_models import PatternSession, PatternExecution
+# ----------------------------------------------------------------------------------------
+# Models
+# ----------------------------------------------------------------------------------------
 
-# Import pattern functions
-from sequential.sequential import run_sequential_orchestration
-from concurrent_pattern.concurrent import run_concurrent_orchestration
-from group_chat.group_chat import run_group_chat_orchestration
-from handoff.handoff import run_handoff_orchestration
-from magentic.magentic import run_magentic_orchestration
-from react.react import run_deep_research_orchestration
 
-# Pydantic models for API
 class PatternRequest(BaseModel):
     pattern: str
     task: str
     session_id: Optional[str] = None
-    mode: Optional[str] = None  # For deep_research pattern: baseline, reviewer, analyst, private, multimodal, full
+    mode: Optional[str] = None  # deep_research: baseline, reviewer, analyst, private, multimodal, full
+
 
 class PatternResponse(BaseModel):
     execution_id: str
@@ -97,11 +112,13 @@ class PatternResponse(BaseModel):
     message: str
     pattern: str
 
+
 class AgentActivity(BaseModel):
     agent: str
     input: str
     output: str
     timestamp: Optional[str] = None
+
 
 class ExecutionStatus(BaseModel):
     execution_id: str
@@ -119,6 +136,7 @@ class ExecutionStatus(BaseModel):
     task: Optional[str] = None
     agent_outputs: Optional[List[AgentActivity]] = []
 
+
 class PatternInfo(BaseModel):
     name: str
     description: str
@@ -127,45 +145,52 @@ class PatternInfo(BaseModel):
     example_scenario: str
     use_cases: List[str]
 
+
 class SystemStatus(BaseModel):
-    azure_openai_configured: bool
+    azure_openai_configured: bool  # name kept for the SPA: Foundry/APIM model access is configured
     agent_framework_available: bool
     endpoint: str
     model: str
 
-# Global execution tracking
-executions: Dict[str, ExecutionStatus] = {}
 
-# Global event handlers for real-time updates
+# ----------------------------------------------------------------------------------------
+# In-memory execution tracking (per process); every entry is owned by one principal
+# ----------------------------------------------------------------------------------------
+
+executions: Dict[str, ExecutionStatus] = {}
+execution_owners: Dict[str, str] = {}
 execution_event_handlers: Dict[str, List] = {}
 
-def add_agent_activity(execution_id: str, activity: AgentActivity):
+
+def add_agent_activity(execution_id: str, activity: AgentActivity) -> None:
     """Add a real agent activity to an execution and notify listeners."""
-    if execution_id in executions:
-        if executions[execution_id].agent_outputs is None:
-            executions[execution_id].agent_outputs = []
-        executions[execution_id].agent_outputs.append(activity)
-        
-        # Notify any event handlers (for real-time updates)
-        if execution_id in execution_event_handlers:
-            for handler in execution_event_handlers[execution_id]:
-                try:
-                    handler(executions[execution_id])
-                except:
-                    pass  # Ignore handler errors
+    execution = executions.get(execution_id)
+    if execution is None:
+        return
+    if execution.agent_outputs is None:
+        execution.agent_outputs = []
+    execution.agent_outputs.append(activity)
+    for handler in execution_event_handlers.get(execution_id, []):
+        try:
+            handler(execution)
+        except Exception:  # a listener must never break the run
+            logger.debug("execution handler failed", exc_info=True)
 
-def register_execution_handler(execution_id: str, handler):
+
+def register_execution_handler(execution_id: str, handler) -> None:
     """Register a handler to receive real-time execution updates."""
-    if execution_id not in execution_event_handlers:
-        execution_event_handlers[execution_id] = []
-    execution_event_handlers[execution_id].append(handler)
+    execution_event_handlers.setdefault(execution_id, []).append(handler)
 
-def unregister_execution_handlers(execution_id: str):
+
+def unregister_execution_handlers(execution_id: str) -> None:
     """Clean up event handlers for an execution."""
-    if execution_id in execution_event_handlers:
-        del execution_event_handlers[execution_id]
+    execution_event_handlers.pop(execution_id, None)
 
+
+# ----------------------------------------------------------------------------------------
 # Pattern metadata
+# ----------------------------------------------------------------------------------------
+
 PATTERNS = {
     "sequential": PatternInfo(
         name="Sequential",
@@ -177,8 +202,8 @@ PATTERNS = {
             "Strategic planning and analysis",
             "Research and development workflows",
             "Content creation pipelines",
-            "Quality assurance processes"
-        ]
+            "Quality assurance processes",
+        ],
     ),
     "concurrent": PatternInfo(
         name="Concurrent",
@@ -190,8 +215,8 @@ PATTERNS = {
             "Multi-perspective analysis",
             "Risk assessment workflows",
             "Parallel evaluations",
-            "Consensus building"
-        ]
+            "Consensus building",
+        ],
     ),
     "group_chat": PatternInfo(
         name="Group Chat",
@@ -203,8 +228,8 @@ PATTERNS = {
             "Collaborative decision making",
             "Stakeholder consultations",
             "Iterative refinement",
-            "Team coordination"
-        ]
+            "Team coordination",
+        ],
     ),
     "handoff": PatternInfo(
         name="Handoff",
@@ -216,8 +241,8 @@ PATTERNS = {
             "Customer service routing",
             "Task delegation",
             "Specialist assignments",
-            "Workflow automation"
-        ]
+            "Workflow automation",
+        ],
     ),
     "magentic": PatternInfo(
         name="Magentic",
@@ -229,8 +254,8 @@ PATTERNS = {
             "Project management",
             "Goal-oriented coordination",
             "Task tracking",
-            "Resource management"
-        ]
+            "Resource management",
+        ],
     ),
     "deep_research": PatternInfo(
         name="Deep Research",
@@ -243,12 +268,11 @@ PATTERNS = {
             "Technical deep-dives with documentation",
             "Academic research with citations",
             "Multi-source intelligence gathering",
-            "Private knowledge discovery"
-        ]
-    )
+            "Private knowledge discovery",
+        ],
+    ),
 }
 
-# Pattern function mapping
 PATTERN_FUNCTIONS = {
     "sequential": run_sequential_orchestration,
     "concurrent": run_concurrent_orchestration,
@@ -258,64 +282,90 @@ PATTERN_FUNCTIONS = {
     "deep_research": run_deep_research_orchestration,
 }
 
+SERVICE_STATUS_PAYLOAD = {"name": "Agent Patterns API", "version": "2.0.0", "status": "running"}
+
+
+# ----------------------------------------------------------------------------------------
+# Authentication (Entra JWT via accelerator_common)
+# ----------------------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def _auth_components() -> Tuple[Optional[EasyAuthConfig], Optional[Any]]:
+    try:
+        config = EasyAuthConfig.from_env()
+    except AuthenticationError:
+        return None, None
+    return config, build_jwks_client(config)
+
+
+def _auth_headers(request: Request) -> Dict[str, str]:
+    """``Authorization`` bearer, or the EasyAuth token-store access token (validated like any bearer)."""
+    headers = dict(request.headers)
+    if "authorization" not in headers:
+        token = headers.get("x-ms-token-aad-access-token")
+        if token:
+            return {"authorization": f"Bearer {token}"}
+    return headers
+
+
+async def current_principal(request: Request) -> Principal:
+    """FastAPI dependency: the authenticated caller or HTTP 401."""
+    config, jwks = _auth_components()
+    try:
+        return authenticate_headers(_auth_headers(request), config=config, jwks=jwks)
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=401, detail=f"Authentication required ({exc.reason})") from exc
+
+
+# ----------------------------------------------------------------------------------------
+# App lifecycle
+# ----------------------------------------------------------------------------------------
+
+repository: Optional[PatternRepository] = None
+_cosmos_store: Optional[CosmosStore] = None
+_cosmos_credential: Any = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Start telemetry and (when configured) keyless Cosmos persistence."""
+    global repository, _cosmos_store, _cosmos_credential
+    init_observability(app)
+
+    settings = get_settings()
+    database = os.getenv("COSMOS_DB_DATABASE") or settings.cosmos_database
+    container = os.getenv("COSMOS_DB_CONTAINER")
+    if settings.cosmos_endpoint and container:
+        try:
+            _cosmos_credential = build_async_credential()
+            _cosmos_store = CosmosStore(settings.cosmos_endpoint, database, _cosmos_credential)
+            await _cosmos_store.open()
+            repository = PatternRepository(_cosmos_store, container)
+            logger.info("CosmosDB persistence initialized: %s/%s", database, container)
+        except Exception as exc:
+            logger.warning("CosmosDB initialization failed (%s); continuing without persistence", type(exc).__name__)
+            repository = None
+    else:
+        logger.info("CosmosDB not configured - running without persistence")
+
+    try:
+        yield
+    finally:
+        if _cosmos_store is not None:
+            await _cosmos_store.close()
+        if _cosmos_credential is not None and hasattr(_cosmos_credential, "close"):
+            await _cosmos_credential.close()
+        repository = None
+
+
 app = FastAPI(
     title="Agent Patterns API",
     description="REST API for Microsoft Agent Framework Orchestration Patterns",
-    version="1.0.0"
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-SERVICE_STATUS_PAYLOAD = {
-    "name": "Agent Patterns API",
-    "version": "1.0.0",
-    "status": "running"
-}
-
-# Initialize CosmosDB memory store
-cosmos_store: Optional[CosmosMemoryStore] = None
-
-@app.on_event("startup")
-async def startup_event():
-    """Initialize CosmosDB on startup."""
-    global cosmos_store
-    
-    # Get CosmosDB configuration from environment
-    cosmos_endpoint = os.getenv("COSMOSDB_ENDPOINT")
-    cosmos_database = os.getenv("COSMOS_DB_DATABASE")
-    cosmos_container = os.getenv("COSMOS_DB_CONTAINER")
-    
-    tenant_id = os.getenv("AZURE_TENANT_ID")
-    client_id = os.getenv("AZURE_CLIENT_ID")
-    client_secret = os.getenv("AZURE_CLIENT_SECRET")
-    
-    if cosmos_endpoint and cosmos_database and cosmos_container:
-        try:
-            cosmos_store = CosmosMemoryStore(
-                endpoint=cosmos_endpoint,
-                database_name=cosmos_database,
-                container_name=cosmos_container,
-                tenant_id=tenant_id,
-                client_id=client_id,
-                client_secret=client_secret
-            )
-            await cosmos_store.initialize()
-            logger.info(f"CosmosDB persistence initialized: {cosmos_database}/{cosmos_container}")
-            print(f"[OK] CosmosDB persistence initialized: {cosmos_database}/{cosmos_container}")
-        except Exception as e:
-            logger.warning(f"CosmosDB initialization failed: {e}")
-            print(f"[WARNING] CosmosDB initialization failed: {e}")
-            print("   Continuing without persistence...")
-    else:
-        logger.info("CosmosDB not configured - running without persistence")
-        print("[WARNING] CosmosDB not configured - running without persistence")
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    """Cleanup on shutdown."""
-    global cosmos_store
-    if cosmos_store:
-        await cosmos_store.close()
-
-# CORS middleware
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5174", "http://localhost:3000"],
@@ -324,298 +374,125 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-async def execute_pattern_background(execution_id: str, pattern: str, task: str, session_id: str = None, mode: str = None):
-    """Execute pattern in background with real-time agent activity updates."""
+
+# ----------------------------------------------------------------------------------------
+# Execution
+# ----------------------------------------------------------------------------------------
+
+
+async def execute_pattern_background(
+    execution_id: str,
+    pattern: str,
+    task: str,
+    session_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> None:
+    """Run a pattern against the live model endpoint, streaming real agent activity into the execution."""
     execution = executions[execution_id]
     start_time = time.time()
-    
-    logger.info(f"Starting execution {execution_id} for pattern: {pattern}")
-    logger.info(f"Task: {task[:100]}...")
-    
+    logger.info("Starting execution %s for pattern %s", execution_id, pattern)
+
+    def agent_activity_callback(agent_name: str, agent_input: str, agent_output: str) -> None:
+        add_agent_activity(
+            execution_id,
+            AgentActivity(agent=agent_name, input=agent_input, output=agent_output, timestamp=datetime.now().isoformat()),
+        )
+        execution.completed_tasks.append(f"{agent_name} completed")
+        expected = max(len(PATTERNS[pattern].agents), 1)
+        execution.progress = 0.3 + (0.6 * min(len(execution.agent_outputs or []) / expected, 1.0))
+        execution.current_task = f"{agent_name} completed"
+
     try:
         execution.status = "running"
         execution.start_time = datetime.now().isoformat()
-        execution.current_task = f"Starting {pattern} orchestration"
-        execution.progress = 0.1
-        execution.agent_outputs = []  # Initialize empty list for real-time updates
-        
-        await asyncio.sleep(0.5)  # Brief pause for UI update
-        
-        execution.current_task = f"Initializing {pattern} agents"
-        execution.progress = 0.2
-        
-        await asyncio.sleep(0.5)  # Brief pause for UI update
-        
         execution.current_task = f"Executing {pattern} workflow"
         execution.progress = 0.3
-        
-        # Execute the actual pattern with real-time updates
-        if pattern in PATTERN_FUNCTIONS:
+        execution.agent_outputs = []
+
+        runner = PATTERN_FUNCTIONS[pattern]
+        if pattern == "deep_research" and mode:
+            outputs = await runner(task=task, mode=mode, agent_callback=agent_activity_callback)
+        else:
+            outputs = await runner(task, agent_callback=agent_activity_callback)
+
+        # Reconcile: anything the runner returned but the callback did not already report.
+        reported = {(a.agent, a.output) for a in (execution.agent_outputs or [])}
+        for output in outputs or []:
+            if (output["agent"], output["output"]) not in reported:
+                add_agent_activity(
+                    execution_id,
+                    AgentActivity(
+                        agent=output["agent"],
+                        input=output["input"],
+                        output=output["output"],
+                        timestamp=output["timestamp"],
+                    ),
+                )
+
+        if execution.status == "cancelled":
+            return
+        execution.result = f"Pattern '{pattern}' executed successfully"
+        execution.duration = time.time() - start_time
+        execution.status = "completed"
+        execution.progress = 1.0
+        execution.current_task = None
+        execution.end_time = datetime.now().isoformat()
+
+        if repository and session_id and user_id:
             try:
-                # Try to call the enhanced pattern function with real-time callbacks
-                logger.info(f"Attempting to execute {pattern} pattern with real-time updates...")
-                print(f"Attempting to execute {pattern} pattern with real-time updates...")
-                
-                # Create a callback to add agent activities in real-time
-                def agent_activity_callback(agent_name: str, agent_input: str, agent_output: str):
-                    """Callback to receive real-time agent activities."""
-                    activity = AgentActivity(
-                        agent=agent_name,
-                        input=agent_input,
-                        output=agent_output,
-                        timestamp=datetime.now().isoformat()
-                    )
-                    add_agent_activity(execution_id, activity)
-                    execution.completed_tasks.append(f"{agent_name} completed")
-                    
-                    # Update progress
-                    pattern_metadata = PATTERNS[pattern]
-                    expected_agents = len(pattern_metadata.agents)
-                    actual_agents = len(execution.agent_outputs or [])
-                    execution.progress = 0.3 + (0.6 * min(actual_agents / expected_agents, 1.0))
-                    execution.current_task = f"{agent_name} completed"
-                
-                # Call pattern function with mode support for deep_research
-                if pattern == "deep_research" and mode:
-                    logger.info(f"Executing deep_research with mode: {mode}")
-                    real_outputs = await run_deep_research_orchestration(task=task, mode=mode)
-                else:
-                    # Call pattern function with callback support
-                    real_outputs = await call_pattern_with_callback(
-                        PATTERN_FUNCTIONS[pattern], 
-                        task, 
-                        agent_activity_callback
-                    )
-                
-                if real_outputs:
-                    # Ensure we have all activities captured
-                    for output in real_outputs:
-                        activity = AgentActivity(
-                            agent=output["agent"],
-                            input=output["input"],
-                            output=output["output"],
-                            timestamp=output["timestamp"]
-                        )
-                        # Only add if not already present (avoid duplicates from callbacks)
-                        if not any(a.agent == activity.agent and a.timestamp == activity.timestamp 
-                                  for a in (execution.agent_outputs or [])):
-                            add_agent_activity(execution_id, activity)
-                
-                execution.result = f"Pattern '{pattern}' executed successfully with real-time agent activities"
-                
-            except Exception as e:
-                print(f"Real-time execution failed, using fallback: {e}")
-                # Fallback to enhanced simulation with real-time updates
-                await execute_pattern_with_live_simulation(execution_id, pattern, task)
-                execution.result = f"Pattern execution completed using enhanced simulation"
-            
-            execution.duration = time.time() - start_time
-            execution.status = "completed" 
-            execution.progress = 1.0
-            execution.current_task = None
-            execution.end_time = datetime.now().isoformat()
-            
-            # Persist completion to CosmosDB
-            if cosmos_store and session_id:
-                try:
-                    await cosmos_store.update_execution(execution_id, {
+                await repository.update_execution(
+                    execution_id,
+                    session_id,
+                    user_id,
+                    {
                         "status": "completed",
-                        "completed_at": datetime.utcnow(),
+                        "completed_at": datetime.now(timezone.utc),
                         "execution_time": execution.duration,
                         "progress": 1.0,
                         "result": execution.result,
-                        "agent_outputs": [
-                            {
-                                "agent": a.agent,
-                                "input": a.input,
-                                "output": a.output,
-                                "timestamp": a.timestamp
-                            } for a in (execution.agent_outputs or [])
-                        ]
-                    })
-                except Exception as e:
-                    print(f"[WARNING] Failed to persist completion to CosmosDB: {e}")
-            
-        else:
-            raise ValueError(f"Unknown pattern: {pattern}")
-            
-    except Exception as e:
+                        "agent_outputs": [a.model_dump() for a in (execution.agent_outputs or [])],
+                    },
+                )
+            except Exception as exc:
+                logger.warning("Failed to persist completion (%s)", type(exc).__name__)
+
+    except Exception as exc:
+        logger.exception("Execution %s failed", execution_id)
         execution.status = "failed"
-        execution.error = str(e)
+        execution.error = f"{type(exc).__name__}: {exc}"
         execution.end_time = datetime.now().isoformat()
         execution.duration = time.time() - start_time
-        
-        # Persist failure to CosmosDB
-        if cosmos_store and session_id:
+        if repository and session_id and user_id:
             try:
-                await cosmos_store.update_execution(execution_id, {
-                    "status": "failed",
-                    "completed_at": datetime.utcnow(),
-                    "execution_time": execution.duration,
-                    "error_message": str(e)
-                })
+                await repository.update_execution(
+                    execution_id,
+                    session_id,
+                    user_id,
+                    {
+                        "status": "failed",
+                        "completed_at": datetime.now(timezone.utc),
+                        "execution_time": execution.duration,
+                        "error_message": execution.error,
+                    },
+                )
             except Exception as persist_error:
-                print(f"[WARNING] Failed to persist failure to CosmosDB: {persist_error}")
+                logger.warning("Failed to persist failure (%s)", type(persist_error).__name__)
     finally:
-        # Clean up event handlers
         unregister_execution_handlers(execution_id)
 
 
-async def call_pattern_with_callback(pattern_func, task: str, callback_func):
-    """Call a pattern function with callback support for real-time updates."""
-    try:
-        # Try calling with callback parameter
-        return await pattern_func(task, agent_callback=callback_func)
-    except TypeError:
-        # Pattern function doesn't support callback, call normally
-        return await pattern_func(task)
+def _owned_execution(execution_id: str, principal: Principal) -> ExecutionStatus:
+    """The caller's execution, else 404 (an unknown id and another user's id are indistinguishable)."""
+    if execution_id not in executions or execution_owners.get(execution_id) != principal.oid:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    return executions[execution_id]
 
 
-async def execute_pattern_with_live_simulation(execution_id: str, pattern: str, task: str):
-    """Enhanced simulation with real-time agent activity updates."""
-    execution = executions[execution_id]
-    pattern_metadata = PATTERNS[pattern]
-    
-    for i, agent_name in enumerate(pattern_metadata.agents):
-        execution.current_task = f"{agent_name} processing..."
-        
-        # Simulate agent thinking time
-        await asyncio.sleep(1.0 + (i * 0.5))  # Slightly longer for later agents
-        
-        # Create realistic agent output based on pattern
-        agent_output = generate_realistic_agent_output(agent_name, task, pattern)
-        
-        # Create and add real-time agent activity
-        activity = AgentActivity(
-            agent=agent_name,
-            input=task if i == 0 else f"Output from {pattern_metadata.agents[i-1]}",
-            output=agent_output,
-            timestamp=datetime.now().isoformat()
-        )
-        
-        # Add activity in real-time (this will trigger frontend updates)
-        add_agent_activity(execution_id, activity)
-        execution.completed_tasks.append(f"{agent_name} completed")
-        
-        # Update progress
-        execution.progress = 0.3 + (0.6 * (i + 1) / len(pattern_metadata.agents))
-        execution.current_task = f"{agent_name} completed"
+# ----------------------------------------------------------------------------------------
+# Routes
+# ----------------------------------------------------------------------------------------
 
-
-def generate_realistic_agent_output(agent_name: str, task: str, pattern: str) -> str:
-    """Generate more realistic agent outputs based on agent role and pattern."""
-    task_summary = task[:80] + "..." if len(task) > 80 else task
-    
-    outputs = {
-        "Planner": f"""## Strategic Analysis for: {task_summary}
-
-### Key Objectives:
-- Define clear project scope and deliverables
-- Identify critical success factors and constraints  
-- Establish timeline and resource requirements
-- Create risk mitigation strategies
-
-### Recommended Approach:
-1. **Phase 1**: Research and Analysis (2-3 weeks)
-2. **Phase 2**: Solution Design (3-4 weeks) 
-3. **Phase 3**: Implementation Planning (2 weeks)
-4. **Phase 4**: Quality Validation (1-2 weeks)
-
-### Success Metrics:
-- Stakeholder alignment achieved
-- Technical feasibility confirmed
-- Resource allocation optimized
-- Risk factors identified and mitigated
-
-*Proceeding to detailed research phase...*""",
-
-        "Researcher": f"""## Research Findings for: {task_summary}
-
-### Market Analysis:
-- **Industry Trends**: Current market shows 15-20% growth in this sector
-- **Competitive Landscape**: 3-5 major players with differentiated approaches
-- **Technology Stack**: Modern solutions leverage cloud-native architectures
-- **Regulatory Requirements**: Compliance with industry standards required
-
-### Technical Requirements:
-- **Scalability**: Must support 10x growth over 2 years
-- **Security**: Enterprise-grade security and data protection
-- **Integration**: API-first approach for third-party connections
-- **Performance**: Sub-200ms response times required
-
-### Key Recommendations:
-✅ Adopt microservices architecture for flexibility
-✅ Implement comprehensive monitoring and logging
-✅ Use containerization for deployment consistency
-✅ Follow DevOps best practices for CI/CD
-
-*Research complete. Ready for solution design...*""",
-
-        "Writer": f"""# Comprehensive Solution Design
-
-## Executive Summary
-Based on strategic planning and research insights, this solution addresses the core requirements for: **{task_summary}**
-
-## Solution Architecture
-
-### Core Components:
-1. **Frontend Layer**: Modern React-based user interface
-2. **API Gateway**: Centralized request routing and authentication
-3. **Microservices**: Specialized services for each business domain
-4. **Data Layer**: Distributed data storage with caching
-
-### Implementation Strategy:
-- **Phase 1**: MVP development with core features
-- **Phase 2**: Advanced functionality and integrations  
-- **Phase 3**: Performance optimization and scaling
-- **Phase 4**: Monitoring, analytics, and continuous improvement
-
-### Technology Stack:
-- **Frontend**: React, TypeScript, Tailwind CSS
-- **Backend**: Python/FastAPI, Node.js
-- **Database**: PostgreSQL, Redis for caching
-- **Infrastructure**: Docker, Kubernetes, Azure/AWS
-
-## Quality Assurance Plan
-- Unit testing coverage > 85%
-- Integration testing for all APIs
-- Performance testing under load
-- Security scanning and penetration testing
-
-*Solution design complete. Ready for quality review...*""",
-
-        "Reviewer": f"""## Quality Review & Final Recommendations
-
-### ✅ Strengths Identified:
-- **Strategic Alignment**: Solution directly addresses business objectives
-- **Technical Excellence**: Modern, scalable architecture selected
-- **Risk Management**: Comprehensive mitigation strategies in place  
-- **Implementation Clarity**: Clear phases and deliverables defined
-
-### 🔍 Areas for Enhancement:
-- **Timeline Optimization**: Consider parallel workstreams to reduce time-to-market
-- **Cost Analysis**: Include detailed ROI projections and budget breakdown
-- **Change Management**: Add user adoption and training strategies
-- **Monitoring Strategy**: Expand observability and alerting capabilities
-
-### 📋 Final Checklist:
-✅ Business requirements fully addressed
-✅ Technical feasibility confirmed  
-✅ Resource requirements identified
-✅ Risk mitigation strategies defined
-✅ Success metrics established
-✅ Quality assurance plan approved
-
-### 🎯 Recommendation: **APPROVED FOR IMPLEMENTATION**
-
-This solution provides a solid foundation for: **{task_summary}**
-
-The proposed approach balances innovation with pragmatic implementation, ensuring both immediate value delivery and long-term scalability.
-
-*Quality review complete. Ready for project kickoff!*"""
-    }
-    
-    return outputs.get(agent_name, f"{agent_name} has successfully processed the task: {task_summary}. Analysis complete and ready for next phase.")
 
 @app.get("/", include_in_schema=False)
 async def root():
@@ -627,98 +504,90 @@ async def root():
     return SERVICE_STATUS_PAYLOAD
 
 
+@app.get("/health", include_in_schema=False)
+async def health():
+    """Liveness probe (used by the container HEALTHCHECK)."""
+    return {"status": "ok"}
+
+
 @app.get("/api/status")
 async def api_status():
     """API status endpoint for health probes."""
     return SERVICE_STATUS_PAYLOAD
+
 
 @app.get("/patterns", response_model=List[PatternInfo])
 async def get_patterns():
     """Get available orchestration patterns."""
     return list(PATTERNS.values())
 
+
 @app.get("/patterns/history", response_model=List[ExecutionStatus])
-async def get_execution_history():
-    """Get execution history from memory."""
-    return list(executions.values())
+async def get_execution_history(principal: Principal = Depends(current_principal)):
+    """Get this caller's execution history from memory."""
+    return [e for eid, e in executions.items() if execution_owners.get(eid) == principal.oid]
+
 
 @app.get("/patterns/history/cosmos")
 async def get_cosmos_history(
-    http_request: Request,
-    session_id: Optional[str] = None, 
-    user_id: Optional[str] = None, 
-    limit: int = 50
+    session_id: Optional[str] = None,
+    limit: int = 50,
+    principal: Principal = Depends(current_principal),
 ):
-    """Get execution history from CosmosDB."""
-    if not cosmos_store:
+    """Get this caller's execution history from CosmosDB (never another user's)."""
+    if repository is None:
         raise HTTPException(status_code=503, detail="CosmosDB persistence not configured")
-    
+    limit = max(1, min(limit, 200))
     try:
-        # Get authenticated user if no user_id specified
-        if not user_id:
-            user_details = get_authenticated_user_details(dict(http_request.headers))
-            user_id = user_details.get("user_principal_id")
-            if not user_id:
-                raise HTTPException(status_code=401, detail="User authentication required")
-        
         if session_id:
-            # Get executions for specific session
-            pattern_executions = await cosmos_store.get_executions_by_session(session_id)
+            rows = await repository.get_executions_by_session(session_id, principal.oid)
         else:
-            # Get executions for authenticated/specified user
-            pattern_executions = await cosmos_store.get_executions_by_user(user_id, limit)
-        
-        # Convert to ExecutionStatus format
-        return [
-            {
-                "execution_id": exec.execution_id,
-                "status": exec.status,
-                "progress": exec.progress,
-                "pattern": exec.pattern,
-                "task": exec.task,
-                "start_time": exec.started_at.isoformat() if exec.started_at else None,
-                "end_time": exec.completed_at.isoformat() if exec.completed_at else None,
-                "duration": exec.execution_time,
-                "result": exec.result,
-                "error": exec.error_message,
-                "agent_outputs": exec.agent_outputs,
-                "current_task": exec.current_task,
-                "completed_tasks": exec.completed_tasks,
-                "failed_tasks": exec.failed_tasks
-            }
-            for exec in pattern_executions
-        ]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to retrieve history: {str(e)}")
+            rows = await repository.get_executions_by_user(principal.oid, limit)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to retrieve history ({type(exc).__name__})") from exc
+
+    return [
+        {
+            "execution_id": e.execution_id,
+            "status": e.status,
+            "progress": e.progress,
+            "pattern": e.pattern,
+            "task": e.task,
+            "start_time": e.started_at.isoformat() if e.started_at else None,
+            "end_time": e.completed_at.isoformat() if e.completed_at else None,
+            "duration": e.execution_time,
+            "result": e.result,
+            "error": e.error_message,
+            "agent_outputs": e.agent_outputs,
+            "current_task": e.current_task,
+            "completed_tasks": e.completed_tasks,
+            "failed_tasks": e.failed_tasks,
+        }
+        for e in rows
+    ]
+
 
 @app.get("/patterns/sessions/cosmos")
-async def get_cosmos_sessions(http_request: Request, user_id: Optional[str] = None, limit: int = 50):
-    """Get sessions from CosmosDB."""
-    if not cosmos_store:
+async def get_cosmos_sessions(limit: int = 50, principal: Principal = Depends(current_principal)):
+    """Get this caller's sessions from CosmosDB."""
+    if repository is None:
         raise HTTPException(status_code=503, detail="CosmosDB persistence not configured")
-    
+    limit = max(1, min(limit, 200))
     try:
-        # Get authenticated user if no user_id specified
-        if not user_id:
-            user_details = get_authenticated_user_details(dict(http_request.headers))
-            user_id = user_details.get("user_principal_id")
-            if not user_id:
-                raise HTTPException(status_code=401, detail="User authentication required")
-        
-        sessions = await cosmos_store.get_all_sessions(user_id, limit)
-        
-        return [
-            {
-                "session_id": session.session_id,
-                "user_id": session.user_id,
-                "created_at": session.created_at.isoformat(),
-                "last_active": session.last_active.isoformat(),
-                "metadata": session.metadata
-            }
-            for session in sessions
-        ]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to retrieve sessions: {str(e)}")
+        sessions = await repository.get_all_sessions(principal.oid, limit)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to retrieve sessions ({type(exc).__name__})") from exc
+    return [
+        {
+            "session_id": s.session_id,
+            "user_id": s.user_id,
+            "created_at": s.created_at.isoformat(),
+            "last_active": s.last_active.isoformat(),
+            "metadata": s.metadata,
+        }
+        for s in sessions
+    ]
+
 
 @app.get("/patterns/{pattern_name}", response_model=PatternInfo)
 async def get_pattern_details(pattern_name: str):
@@ -727,131 +596,113 @@ async def get_pattern_details(pattern_name: str):
         raise HTTPException(status_code=404, detail="Pattern not found")
     return PATTERNS[pattern_name]
 
+
 @app.post("/patterns/execute", response_model=PatternResponse)
-async def execute_pattern(request: PatternRequest, background_tasks: BackgroundTasks, http_request: Request):
+async def execute_pattern(
+    request: PatternRequest,
+    background_tasks: BackgroundTasks,
+    principal: Principal = Depends(current_principal),
+):
     """Execute an orchestration pattern."""
     if request.pattern not in PATTERN_FUNCTIONS:
         raise HTTPException(status_code=400, detail=f"Unknown pattern: {request.pattern}")
-    
+
     execution_id = str(uuid.uuid4())
-    
-    # Get authenticated user from headers
-    user_details = get_authenticated_user_details(dict(http_request.headers))
-    user_id = user_details.get("user_principal_id")
-    user_name = user_details.get("user_name")
-    
-    if not user_id:
-        raise HTTPException(status_code=401, detail="User authentication required")
-    
-    # Get or create session_id (use provided session_id or create new one)
+    user_id = principal.oid
     session_id = request.session_id or str(uuid.uuid4())
-    
-    print(f"🔐 Executing pattern for user: {user_name} ({user_id})")
-    
-    # Initialize execution status
-    execution = ExecutionStatus(
+
+    executions[execution_id] = ExecutionStatus(
         execution_id=execution_id,
         status="pending",
         progress=0.0,
         pattern=request.pattern,
         task=request.task,
-        agent_outputs=[]
+        agent_outputs=[],
     )
-    
-    executions[execution_id] = execution
-    
-    # Persist to CosmosDB if available
-    if cosmos_store:
+    execution_owners[execution_id] = user_id
+
+    if repository:
         try:
-            # Create or update session
-            existing_session = await cosmos_store.get_session(session_id)
-            if not existing_session:
-                pattern_session = PatternSession(
+            existing = await repository.get_session(session_id, user_id)
+            if existing is None:
+                await repository.create_session(
+                    PatternSession(session_id=session_id, user_id=user_id, metadata={"pattern": request.pattern})
+                )
+            else:
+                await repository.touch_session(session_id, user_id)
+            await repository.create_execution(
+                PatternExecution(
+                    id=execution_id,
+                    execution_id=execution_id,
                     session_id=session_id,
                     user_id=user_id,
-                    metadata={"pattern": request.pattern}
+                    pattern=request.pattern,
+                    task=request.task,
+                    status="pending",
                 )
-                await cosmos_store.create_session(pattern_session)
-            else:
-                await cosmos_store.update_session(session_id, {"last_active": datetime.utcnow()})
-            
-            # Create execution record
-            pattern_execution = PatternExecution(
-                execution_id=execution_id,
-                session_id=session_id,
-                user_id=user_id,
-                pattern=request.pattern,
-                task=request.task,
-                status="pending"
             )
-            await cosmos_store.create_execution(pattern_execution)
-        except Exception as e:
-            print(f"[WARNING] Failed to persist execution to CosmosDB: {e}")
-    
-    # Start background execution
-    logger.info(f"Starting background execution for {request.pattern} pattern (mode: {request.mode})")
-    background_tasks.add_task(execute_pattern_background, execution_id, request.pattern, request.task, session_id, request.mode)
-    
+        except Exception as exc:
+            logger.warning("Failed to persist execution (%s)", type(exc).__name__)
+
+    background_tasks.add_task(
+        execute_pattern_background, execution_id, request.pattern, request.task, session_id, request.mode, user_id
+    )
+
     return PatternResponse(
         execution_id=execution_id,
         status="pending",
         message=f"Started execution of {request.pattern} pattern" + (f" (mode: {request.mode})" if request.mode else ""),
-        pattern=request.pattern
+        pattern=request.pattern,
     )
 
+
 @app.get("/patterns/status/{execution_id}", response_model=ExecutionStatus)
-async def get_execution_status(execution_id: str):
+async def get_execution_status(execution_id: str, principal: Principal = Depends(current_principal)):
     """Get execution status."""
-    if execution_id not in executions:
-        raise HTTPException(status_code=404, detail="Execution not found")
-    return executions[execution_id]
+    return _owned_execution(execution_id, principal)
+
 
 @app.post("/patterns/cancel/{execution_id}")
-async def cancel_execution(execution_id: str):
+async def cancel_execution(execution_id: str, principal: Principal = Depends(current_principal)):
     """Cancel an execution."""
-    if execution_id not in executions:
-        raise HTTPException(status_code=404, detail="Execution not found")
-    
-    execution = executions[execution_id]
-    if execution.status == "running":
+    execution = _owned_execution(execution_id, principal)
+    if execution.status in ("pending", "running"):
         execution.status = "cancelled"
         execution.end_time = datetime.now().isoformat()
         execution.current_task = None
-    
     return {"message": "Execution cancelled"}
+
 
 @app.get("/system/status", response_model=SystemStatus)
 async def get_system_status():
-    """Get system configuration status."""
-    # Check Azure OpenAI configuration
-    azure_endpoint = os.getenv('AZURE_OPENAI_ENDPOINT')
-    azure_key = os.getenv('AZURE_OPENAI_KEY')
-    deployment_name = os.getenv('AZURE_OPENAI_CHAT_DEPLOYMENT_NAME')
-    
-    azure_configured = all([azure_endpoint, azure_key, deployment_name])
-    
-    # Check Agent Framework availability
+    """Model-access configuration status (no secrets: URLs and deployment names only)."""
+    settings = get_settings()
+    configured = bool(settings.apim_gateway_url or settings.foundry_project_endpoint)
+
     try:
-        import agent_framework
+        import agent_framework  # noqa: F401
+
         framework_available = True
     except ImportError:
         framework_available = False
-    
+
+    role = os.getenv("PATTERNS_MODEL_ROLE") or "fast"
+    try:
+        model = ModelAliasResolver().resolve(role)
+    except ValueError:
+        model = "Not configured"
+
     return SystemStatus(
-        azure_openai_configured=azure_configured,
+        azure_openai_configured=configured,
         agent_framework_available=framework_available,
-        endpoint=azure_endpoint or "Not configured",
-        model=deployment_name or "Not configured"
+        endpoint=settings.apim_gateway_url or settings.foundry_project_endpoint or "Not configured",
+        model=model,
     )
 
+
 # Register /api-prefixed aliases so the SPA can continue using the Vite proxy path
-def _register_api_alias(path: str, endpoint, methods: list[str]) -> None:
-    app.add_api_route(
-        f"/api{path}",
-        endpoint,
-        methods=methods,
-        include_in_schema=False
-    )
+def _register_api_alias(path: str, endpoint, methods: list) -> None:
+    app.add_api_route(f"/api{path}", endpoint, methods=methods, include_in_schema=False)
 
 
 _register_api_alias("/patterns", get_patterns, ["GET"])
@@ -866,6 +717,7 @@ _register_api_alias("/system/status", get_system_status, ["GET"])
 
 # Serve frontend static files (for production)
 if FRONTEND_DIST_DIR:
+
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
         """Serve built frontend assets with SPA fallback for client-side routing."""
@@ -886,6 +738,8 @@ if FRONTEND_DIST_DIR:
 
         return SERVICE_STATUS_PAYLOAD
 
+
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)

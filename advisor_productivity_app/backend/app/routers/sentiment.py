@@ -1,456 +1,196 @@
-"""
-Sentiment Analysis Router
+"""Sentiment endpoints (REST + WebSocket) for the advisor coaching view.
 
-Provides REST and WebSocket endpoints for real-time sentiment analysis.
-Integrates with transcription stream to provide live sentiment insights.
+Privacy / RAI order (P02-T04):
+
+* Text sent by a client is **untrusted raw text**. It is redacted server-side by the managed Azure AI Language PII
+  service *before* the sentiment model sees it; when redaction is unavailable the request is denied
+  (``503 pii_redaction_unavailable``, quarantined) and nothing is analysed or stored.
+* Prior-conversation context comes from the server-held, redacted session transcript only - client-supplied ``context``
+  and per-segment results are never used as model input.
+* Sentiment, emotions and "investment readiness" are **advisor coaching context only** (see ``not_for_suitability`` in
+  every result). They never select or filter recommendations.
+* Everything is bound to the authenticated principal's session (JWT identity; 403/404 for other owners' sessions).
+
+Text is accepted in JSON bodies only (never query strings, which end up in access logs).
 """
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Query
-from typing import Dict, Any, List, Optional
-import asyncio
-import json
-from datetime import datetime
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
 import structlog
+from fastapi import APIRouter, Body, Depends, WebSocket
+from pydantic import BaseModel, ConfigDict, Field
 
-from ..agents.sentiment_agent import InvestmentSentimentAgent
-from ..models.task_models import (
-    SentimentAnalysis,
-    SentimentType,
-    Session
-)
-from ..infra.settings import get_settings
+from ..auth import require_user
+from ..errors import http_errors
+from ..services.orchestration_service import OrchestrationService, get_service
+from ..ws_support import Reply, SessionSocketRegistry, now_iso, plain_error, serve_socket
 
 logger = structlog.get_logger(__name__)
-router = APIRouter(prefix="/sentiment", tags=["sentiment"])
 
-# Initialize settings
-settings = get_settings()
+router = APIRouter(prefix="/sentiment", tags=["sentiment"], dependencies=[Depends(require_user)])
 
-# Initialize sentiment agent
-sentiment_agent = InvestmentSentimentAgent(settings)
+#: Hard ceiling for the request model; the effective limit is ``settings.max_request_text_chars`` (enforced server-side).
+_TEXT_FIELD_MAX = 2_000_000
 
 
-class SentimentWebSocketManager:
-    """Manages WebSocket connections for real-time sentiment analysis."""
-    
-    def __init__(self):
-        self.active_connections: Dict[str, WebSocket] = {}
-        self.session_data: Dict[str, Dict[str, Any]] = {}
-        
-    async def connect(self, websocket: WebSocket, session_id: str):
-        """Accept and register a WebSocket connection."""
-        await websocket.accept()
-        self.active_connections[session_id] = websocket
-        self.session_data[session_id] = {
-            "connected_at": datetime.utcnow().isoformat(),
-            "sentiment_history": [],
-            "last_analysis": None
-        }
-        logger.info(
-            "Sentiment WebSocket connected",
-            session_id=session_id,
-            total_connections=len(self.active_connections)
+class SentimentWebSocketManager(SessionSocketRegistry):
+    """Live sentiment sockets, one per session. History lives in the session state of the orchestration service."""
+
+    def __init__(self) -> None:
+        super().__init__("sentiment")
+
+    async def send_sentiment_update(self, session_id: str, sentiment_data: Dict[str, Any]) -> bool:
+        """Push one analysis result to the session's socket (no-op when none is connected)."""
+        return await self.send(
+            session_id, {"type": "sentiment_update", "timestamp": now_iso(), "data": sentiment_data}
         )
-    
-    def disconnect(self, session_id: str):
-        """Remove a WebSocket connection."""
-        if session_id in self.active_connections:
-            del self.active_connections[session_id]
-        if session_id in self.session_data:
-            del self.session_data[session_id]
-        logger.info(
-            "Sentiment WebSocket disconnected",
-            session_id=session_id,
-            remaining_connections=len(self.active_connections)
-        )
-    
-    async def send_sentiment_update(
-        self,
-        session_id: str,
-        sentiment_data: Dict[str, Any]
-    ):
-        """Send sentiment analysis update to client."""
-        if session_id in self.active_connections:
-            try:
-                websocket = self.active_connections[session_id]
-                await websocket.send_json({
-                    "type": "sentiment_update",
-                    "timestamp": datetime.utcnow().isoformat(),
-                    "data": sentiment_data
-                })
-                
-                # Store in history
-                if session_id in self.session_data:
-                    self.session_data[session_id]["sentiment_history"].append({
-                        "timestamp": datetime.utcnow().isoformat(),
-                        "sentiment": sentiment_data
-                    })
-                    self.session_data[session_id]["last_analysis"] = sentiment_data
-                
-            except Exception as e:
-                logger.error(
-                    "Failed to send sentiment update",
-                    session_id=session_id,
-                    error=str(e)
-                )
-    
-    async def send_error(self, session_id: str, error_message: str):
-        """Send error message to client."""
-        if session_id in self.active_connections:
-            try:
-                websocket = self.active_connections[session_id]
-                await websocket.send_json({
-                    "type": "error",
-                    "timestamp": datetime.utcnow().isoformat(),
-                    "message": error_message
-                })
-            except Exception as e:
-                logger.error(
-                    "Failed to send error message",
-                    session_id=session_id,
-                    error=str(e)
-                )
-    
-    def get_session_data(self, session_id: str) -> Optional[Dict[str, Any]]:
-        """Get session data."""
-        return self.session_data.get(session_id)
+
+    async def send_error(self, session_id: str, error_message: str) -> bool:
+        return await self.send(session_id, plain_error("sentiment_error", error_message))
 
 
 # Global manager instance
 sentiment_ws_manager = SentimentWebSocketManager()
 
 
+# ------------------------------------------------------------------------------------------------ WebSocket
 @router.websocket("/ws/{session_id}")
-async def sentiment_websocket(websocket: WebSocket, session_id: str):
+async def sentiment_websocket(websocket: WebSocket, session_id: str, owner: str = Depends(require_user)) -> None:
+    """Live sentiment updates for the caller's own session.
+
+    Client sends ``{"type": "analyze", "text": "...", "speaker": "advisor|client"}`` (``context`` is ignored: the server
+    uses its own redacted transcript), ``{"type": "get_history"}`` or ``{"type": "ping"}``.
+    Server sends ``sentiment_update`` (``data`` = analysis), ``history``, ``pong`` and content-free ``error`` events.
     """
-    WebSocket endpoint for real-time sentiment analysis.
-    
-    Listens for transcript segments and provides live sentiment updates.
-    
-    Client sends:
-    {
-        "type": "analyze",
-        "text": "transcript segment",
-        "speaker": "advisor|client",
-        "context": {...}
-    }
-    
-    Server sends:
-    {
-        "type": "sentiment_update",
-        "timestamp": "ISO timestamp",
-        "data": {sentiment analysis results}
-    }
-    """
-    await sentiment_ws_manager.connect(websocket, session_id)
-    
-    try:
-        while True:
-            # Receive message from client
-            data = await websocket.receive_json()
-            
-            message_type = data.get("type")
-            
-            if message_type == "analyze":
-                # Extract content
-                text = data.get("text", "")
-                speaker = data.get("speaker")
-                context = data.get("context", {})
-                
-                if not text:
-                    await sentiment_ws_manager.send_error(
-                        session_id,
-                        "No text provided for sentiment analysis"
-                    )
-                    continue
-                
-                # Perform sentiment analysis
-                try:
-                    result = await sentiment_agent.analyze_investment_sentiment(
-                        content=text,
-                        session_id=session_id,
-                        speaker=speaker,
-                        context=context
-                    )
-                    
-                    # Send result to client
-                    await sentiment_ws_manager.send_sentiment_update(
-                        session_id,
-                        result
-                    )
-                    
-                except Exception as e:
-                    logger.error(
-                        "Sentiment analysis failed",
-                        session_id=session_id,
-                        error=str(e),
-                        exc_info=True
-                    )
-                    await sentiment_ws_manager.send_error(
-                        session_id,
-                        f"Sentiment analysis failed: {str(e)}"
-                    )
-            
-            elif message_type == "get_history":
-                # Send sentiment history
-                session_data = sentiment_ws_manager.get_session_data(session_id)
-                if session_data:
-                    await websocket.send_json({
-                        "type": "history",
-                        "data": session_data["sentiment_history"]
-                    })
-            
-            elif message_type == "ping":
-                # Heartbeat
-                await websocket.send_json({
-                    "type": "pong",
-                    "timestamp": datetime.utcnow().isoformat()
-                })
-            
-            else:
-                await sentiment_ws_manager.send_error(
-                    session_id,
-                    f"Unknown message type: {message_type}"
-                )
-    
-    except WebSocketDisconnect:
-        logger.info("Client disconnected", session_id=session_id)
-        sentiment_ws_manager.disconnect(session_id)
-    
-    except Exception as e:
-        logger.error(
-            "WebSocket error",
-            session_id=session_id,
-            error=str(e),
-            exc_info=True
-        )
-        sentiment_ws_manager.disconnect(session_id)
+
+    async def handle(service: OrchestrationService, message: Dict[str, Any], reply: Reply) -> None:
+        kind = message.get("type")
+        if kind == "analyze":
+            text = message.get("text")
+            if not isinstance(text, str) or not text.strip():
+                await reply(plain_error("text_required", "No text provided for sentiment analysis"))
+                return
+            speaker = message.get("speaker")
+            result = await service.analyze_sentiment_text(
+                owner, session_id, text, speaker if isinstance(speaker, str) else None
+            )
+            await reply({"type": "sentiment_update", "timestamp": now_iso(), "data": result})
+        elif kind == "get_history":
+            history = service.sentiment_history(owner, session_id)["history"]
+            await reply({"type": "history", "data": history})
+        elif kind == "ping":
+            await reply({"type": "pong", "timestamp": now_iso()})
+        else:
+            await reply(plain_error("unknown_message_type", "Unknown message type"))
+
+    await serve_socket(websocket, sentiment_ws_manager, session_id, owner, handle)
+
+
+# ----------------------------------------------------------------------------------------------------- REST
+class AnalyzeRequest(BaseModel):
+    """Body of ``POST /sentiment/analyze``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    text: str = Field(..., min_length=1, max_length=_TEXT_FIELD_MAX)
+    speaker: Optional[str] = Field(default=None, max_length=32)
+    session_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class ComplianceCheckRequest(BaseModel):
+    """Body of ``POST /sentiment/compliance/check``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    text: str = Field(..., min_length=1, max_length=_TEXT_FIELD_MAX)
+    session_id: Optional[str] = Field(default=None, max_length=128)
 
 
 @router.post("/analyze")
 async def analyze_text_sentiment(
-    text: str,
-    speaker: Optional[str] = None,
-    session_id: Optional[str] = None
-):
-    """
-    REST endpoint for one-time sentiment analysis.
-    
-    Use for analyzing historical transcripts or batch processing.
-    For real-time analysis, use the WebSocket endpoint.
-    """
-    try:
-        if not text or len(text.strip()) == 0:
-            raise HTTPException(status_code=400, detail="No text provided")
-        
-        result = await sentiment_agent.analyze_investment_sentiment(
-            content=text,
-            session_id=session_id,
-            speaker=speaker
-        )
-        
-        return {
-            "status": "success",
-            "sentiment": result
-        }
-    
-    except Exception as e:
-        logger.error("Sentiment analysis failed", error=str(e), exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Sentiment analysis failed: {str(e)}"
-        )
+    request: AnalyzeRequest,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """One-off sentiment analysis of text (redacted first). With ``session_id`` the result joins that session."""
+    with http_errors("sentiment.analyze_failed"):
+        result = await service.analyze_sentiment_text(owner, request.session_id, request.text, request.speaker)
+        return {"status": "success", "sentiment": result}
 
 
 @router.post("/conversation/analyze")
 async def analyze_conversation_flow(
-    segments: List[Dict[str, Any]]
-):
-    """
-    Analyze sentiment progression across multiple conversation segments.
-    
-    Request body:
-    {
-        "segments": [
-            {
-                "text": "transcript segment",
-                "speaker": "advisor|client",
-                "timestamp": "ISO timestamp",
-                "sentiment": {...}  // Optional, will be analyzed if not provided
-            }
-        ]
-    }
-    """
-    try:
-        if not segments or len(segments) == 0:
-            raise HTTPException(status_code=400, detail="No segments provided")
-        
-        # Analyze each segment if sentiment not provided
-        for segment in segments:
-            if "sentiment" not in segment and "text" in segment:
-                sentiment = await sentiment_agent.analyze_investment_sentiment(
-                    content=segment["text"],
-                    speaker=segment.get("speaker")
-                )
-                segment["sentiment"] = sentiment
-        
-        # Analyze conversation flow
-        flow_analysis = await sentiment_agent.analyze_conversation_flow(segments)
-        
+    segments: List[Dict[str, Any]] = Body(...),
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Sentiment progression across segments ``[{text, speaker, timestamp, sentiment?}]`` (text redacted first)."""
+    with http_errors("sentiment.conversation_failed"):
+        outcome = await service.analyze_conversation(owner, segments)
         return {
             "status": "success",
-            "flow_analysis": flow_analysis,
-            "segments_analyzed": len(segments)
+            "flow_analysis": outcome["flow_analysis"],
+            "segments_analyzed": outcome["segments_analyzed"],
         }
-    
-    except Exception as e:
-        logger.error("Conversation flow analysis failed", error=str(e), exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Conversation flow analysis failed: {str(e)}"
-        )
 
 
 @router.post("/compliance/check")
 async def check_compliance(
-    text: str,
-    session_id: Optional[str] = None
-):
-    """
-    Check conversation text for compliance concerns.
-    
-    Returns list of potential compliance issues with severity ratings.
-    """
-    try:
-        if not text or len(text.strip()) == 0:
-            raise HTTPException(status_code=400, detail="No text provided")
-        
-        concerns = await sentiment_agent.detect_compliance_concerns(
-            content=text,
-            context={"session_id": session_id}
-        )
-        
+    request: ComplianceCheckRequest,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Potential compliance concerns in the text (redacted first), with severities. Advisory, not a determination."""
+    with http_errors("sentiment.compliance_failed"):
+        concerns = await service.check_compliance(owner, request.session_id, request.text)
         return {
             "status": "success",
             "concerns": concerns,
-            "requires_review": any(
-                c.get("severity") in ["critical", "high"] 
-                for c in concerns
-            )
+            "requires_review": any(str(item.get("severity", "")).lower() in ("critical", "high") for item in concerns),
         }
-    
-    except Exception as e:
-        logger.error("Compliance check failed", error=str(e), exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Compliance check failed: {str(e)}"
-        )
 
 
 @router.get("/session/{session_id}/history")
-async def get_sentiment_history(session_id: str):
-    """Get sentiment analysis history for a session."""
-    session_data = sentiment_ws_manager.get_session_data(session_id)
-    
-    if not session_data:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No sentiment data found for session {session_id}"
-        )
-    
-    return {
-        "status": "success",
-        "session_id": session_id,
-        "connected_at": session_data.get("connected_at"),
-        "history": session_data.get("sentiment_history", []),
-        "last_analysis": session_data.get("last_analysis")
-    }
+async def get_sentiment_history(
+    session_id: str,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Sentiment analysis history of the caller's own session."""
+    with http_errors("sentiment.history_failed"):
+        return {"status": "success", **service.sentiment_history(owner, session_id)}
 
 
 @router.get("/session/{session_id}/summary")
-async def get_sentiment_summary(session_id: str):
-    """Get aggregated sentiment summary for a session."""
-    session_data = sentiment_ws_manager.get_session_data(session_id)
-    
-    if not session_data:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No sentiment data found for session {session_id}"
-        )
-    
-    history = session_data.get("sentiment_history", [])
-    
-    if not history:
-        return {
-            "status": "success",
-            "session_id": session_id,
-            "message": "No sentiment history available"
-        }
-    
-    # Aggregate sentiment metrics
-    sentiment_scores = []
-    investment_readiness_scores = []
-    emotions = []
-    compliance_flags = []
-    
-    for item in history:
-        sentiment = item.get("sentiment", {})
-        
-        if "sentiment_score" in sentiment:
-            sentiment_scores.append(sentiment["sentiment_score"])
-        
-        if "investment_readiness" in sentiment:
-            readiness = sentiment["investment_readiness"]
-            if isinstance(readiness, dict) and "score" in readiness:
-                investment_readiness_scores.append(readiness["score"])
-        
-        if "investment_emotions" in sentiment:
-            emotions.extend(sentiment["investment_emotions"])
-        
-        if "compliance_flags" in sentiment:
-            compliance_flags.extend(sentiment["compliance_flags"])
-    
-    # Calculate averages
-    avg_sentiment = sum(sentiment_scores) / len(sentiment_scores) if sentiment_scores else 0.0
-    avg_readiness = sum(investment_readiness_scores) / len(investment_readiness_scores) if investment_readiness_scores else 0.0
-    
-    # Determine overall sentiment trend
-    if len(sentiment_scores) >= 2:
-        first_half = sentiment_scores[:len(sentiment_scores)//2]
-        second_half = sentiment_scores[len(sentiment_scores)//2:]
-        
-        avg_first = sum(first_half) / len(first_half)
-        avg_second = sum(second_half) / len(second_half)
-        
-        if avg_second > avg_first + 0.1:
-            trend = "improving"
-        elif avg_second < avg_first - 0.1:
-            trend = "declining"
-        else:
-            trend = "stable"
-    else:
-        trend = "insufficient_data"
-    
-    return {
-        "status": "success",
-        "session_id": session_id,
-        "summary": {
-            "total_analyses": len(history),
-            "average_sentiment_score": round(avg_sentiment, 3),
-            "average_investment_readiness": round(avg_readiness, 3),
-            "sentiment_trend": trend,
-            "total_emotions_detected": len(emotions),
-            "compliance_flags_count": len(compliance_flags),
-            "high_severity_flags": sum(
-                1 for f in compliance_flags 
-                if f.get("severity") in ["critical", "high"]
-            ),
-            "last_analysis": session_data.get("last_analysis")
-        }
-    }
+async def get_sentiment_summary(
+    session_id: str,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Aggregated sentiment metrics of the caller's own session (coaching context, not a suitability assessment)."""
+    with http_errors("sentiment.summary_failed"):
+        history = service.sentiment_history(owner, session_id)
+        summary = service.sentiment_session_summary(owner, session_id)
+        if summary is None:
+            return {"status": "success", "session_id": history["session_id"], "message": "No sentiment history available"}
+        summary = {**summary, "last_analysis": history["last_analysis"]}
+        return {"status": "success", "session_id": history["session_id"], "summary": summary}
 
 
 @router.get("/capabilities")
-async def get_capabilities():
-    """Get sentiment agent capabilities."""
-    return sentiment_agent.get_capabilities()
+async def get_capabilities(service: OrchestrationService = Depends(get_service)) -> Dict[str, Any]:
+    """Static description of what the sentiment agent can do (no session data)."""
+    with http_errors("sentiment.capabilities_failed"):
+        return service.runtime.sentiment.get_capabilities()
+
+
+__all__ = [
+    "SentimentWebSocketManager",
+    "analyze_conversation_flow",
+    "analyze_text_sentiment",
+    "check_compliance",
+    "router",
+    "sentiment_ws_manager",
+]

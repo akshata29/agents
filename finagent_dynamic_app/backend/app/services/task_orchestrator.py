@@ -1,11 +1,24 @@
 """Task orchestrator service for the financial research application."""
 
+import asyncio
+import hmac
+import json
+import os
+import re
 import uuid
+from contextlib import AsyncExitStack
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence
+from weakref import WeakValueDictionary
 
 import structlog
+from accelerator_common.hitl.approvals import ApprovalActor
+from accelerator_common.hitl.run_lock import WorkflowLease
+from accelerator_common.hitl.workflow import DurableApprovalWorkflow
+from accelerator_common.iq.m365_copilot_retrieval import approved_documents_configured
+from accelerator_common.persistence.checkpoint_store import checkpoint_backend_from_environment
+from accelerator_common.settings.feature_flags import load_feature_flags
 
 from ..maf import (
     MAFAgentFactory,
@@ -14,7 +27,7 @@ from ..maf import (
     PlanParsingError,
     PlanStep,
 )
-from agent_framework import ChatAgent, ChatMessage, Role
+from agent_framework import Agent, Message
 from agent_framework.observability import get_tracer
 from opentelemetry.trace import SpanKind
 
@@ -28,6 +41,8 @@ from ..agents import (
     SummarizerAgent,
     TechnicalsAgent,
 )
+from ..agents.base import DataUnavailableError
+from ..maf.step_graph import run_approved_step
 
 from ..models.task_models import (
     InputTask,
@@ -35,6 +50,7 @@ from ..models.task_models import (
     Step,
     AgentMessage,
     HumanFeedback,
+    PlanApprovalFeedback,
     Session,
     StepStatus,
     PlanStatus,
@@ -44,11 +60,88 @@ from ..models.task_models import (
     PlanWithSteps,
     ActionRequest,
     ActionResponse,
+    plan_approval_digest,
 )
-from ..persistence.cosmos_memory import CosmosMemoryStore
-from ..infra.settings import Settings
+from ..persistence.finagent_state_repository import FinAgentStateRepository
+from ..infra.settings import Settings, load_iq_flags_environment
+from ..agents.tool_parameters import validate_tool_parameters
 
 logger = structlog.get_logger(__name__)
+
+
+def _contains_assertion(value: Any, assertion: str) -> bool:
+    if isinstance(value, str):
+        return assertion in value
+    if isinstance(value, dict):
+        return any(
+            _contains_assertion(key, assertion) or _contains_assertion(item, assertion)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_contains_assertion(item, assertion) for item in value)
+    return False
+
+
+_STEP_CONTEXT_PARAMETERS = frozenset(
+    {
+        "ticker", "year", "report_type", "quarter", "years", "days", "period", "interval",
+        "recommendation_type", "summary_type", "persona",
+        "iq_topic", "work_path", "iq_question",
+    }
+)
+_IQ_CAPABILITIES = {
+    "iq_foundry_filings": (
+        AgentType.SEC, "IQ_FOUNDRY_ENABLED",
+        "Retrieve authorized filings; specify ticker and iq_topic (risk_factors or business_overview)",
+    ),
+    "iq_web_news": (AgentType.COMPANY, "IQ_WEB_ENABLED", "Retrieve public news for the reviewed ticker"),
+    "iq_work_read": (
+        AgentType.COMPANY, "IQ_WORK_ENABLED",
+        "Read the approved Graph file work_path using MCP fetch/fetch_blob; this is not native Work IQ retrieval",
+    ),
+    "iq_work_retrieve": (
+        AgentType.COMPANY, "IQ_WORK_ENABLED",
+        "Use native Work IQ preview retrieve for the explicitly approved SharePoint work_path and iq_question",
+    ),
+    "iq_m365_retrieve": (
+        AgentType.COMPANY, "IQ_WORK_ENABLED",
+        "Use Microsoft 365 Copilot Retrieval for the explicitly approved SharePoint folder and iq_question",
+    ),
+    "iq_fabric_query": (
+        AgentType.FUNDAMENTALS, "IQ_FABRIC_ENABLED",
+        "Query the approved Fabric data agent for the reviewed iq_question",
+    ),
+}
+_FINANCIAL_RATIOS = re.compile(r"\bfinancial\s+ratios?\b", re.IGNORECASE)
+_NEGATED_FINANCIAL_RATIOS = re.compile(
+    r"\b(?:no|not(?!\s+only\b)|never|without|exclude|omit|skip|avoid)\b"
+    r"(?:(?![.;!?\n]|\b(?:but|however|instead)\b).){0,48}?\bfinancial\s+ratios?\b",
+    re.IGNORECASE,
+)
+
+
+def _requests_financial_ratios(objective: str) -> bool:
+    negated = [match.span() for match in _NEGATED_FINANCIAL_RATIOS.finditer(objective)]
+    return any(
+        not any(start <= match.start() < end for start, end in negated)
+        for match in _FINANCIAL_RATIOS.finditer(objective)
+    )
+
+
+class StepAlreadyDecidedError(ValueError):
+    """A terminal or currently executing step cannot be approved again."""
+
+
+class ApprovalMismatchError(ValueError):
+    """The decision does not match the currently persisted step."""
+
+
+class PlanIntegrityError(RuntimeError):
+    """A plan's persisted step set is incomplete or inconsistent."""
+
+
+class PlanCoverageError(PlanParsingError):
+    """A planner draft omitted an explicitly requested financial capability."""
 
 
 class TaskOrchestrator:
@@ -57,17 +150,20 @@ class TaskOrchestrator:
     def __init__(
         self,
         settings: Settings,
-        cosmos_store: Optional[CosmosMemoryStore] = None,
+        cosmos_store: Optional[FinAgentStateRepository] = None,
+        approval_workflow: Optional[DurableApprovalWorkflow] = None,
     ):
         self.settings = settings
 
         self.agent_factory = MAFAgentFactory(self.settings)
-        self.planning_agent: Optional[ChatAgent] = None
+        self.planning_agent: Optional[Agent] = None
         self.orchestrator = MAFOrchestrator()
         self._tracer = get_tracer()
 
         self.cosmos = cosmos_store
+        self.approval_workflow = approval_workflow
         self.registered_agents: Dict[str, object] = {}
+        self._approval_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
 
         self.available_agents = self._get_available_agents()
 
@@ -80,16 +176,20 @@ class TaskOrchestrator:
         logger.info("Initializing TaskOrchestrator")
 
         if self.cosmos is None:
-            self.cosmos = CosmosMemoryStore(
+            self.cosmos = FinAgentStateRepository(
                 endpoint=self.settings.COSMOSDB_ENDPOINT,
                 database_name=self.settings.COSMOSDB_DATABASE,
                 container_name=self.settings.COSMOSDB_CONTAINER,
                 tenant_id=self.settings.azure_tenant_id,
                 client_id=self.settings.azure_client_id,
-                client_secret=self.settings.azure_client_secret,
+                state_container_name=self.settings.accelerator_state_container,
             )
 
         await self.cosmos.initialize()
+        if self.approval_workflow is None:
+            self.approval_workflow = DurableApprovalWorkflow(
+                self.cosmos._store, checkpoint_backend=checkpoint_backend_from_environment(os.environ)
+            )
         await self.agent_factory.prepare()
 
         if self.planning_agent is None:
@@ -107,10 +207,10 @@ class TaskOrchestrator:
     async def shutdown(self) -> None:
         logger.info("Shutting down TaskOrchestrator")
 
-        if self.cosmos:
-            await self.cosmos.close()
-
-        await self.agent_factory.close()
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self.agent_factory.close)
+            if self.cosmos:
+                cleanup.push_async_callback(self.cosmos.close)
 
         logger.info("TaskOrchestrator shutdown complete")
 
@@ -130,6 +230,7 @@ class TaskOrchestrator:
                 model=self.agent_factory.get_agent_model("company"),
                 fmp_api_key=self.settings.FMP_API_KEY,
                 mcp_server_url=self.settings.YAHOO_FINANCE_MCP_URL,
+                mcp_api_key=self.settings.mcp_api_key.get_secret_value() if self.settings.mcp_api_key else None,
             ),
             AgentType.SEC.value: SECAgent(
                 name=AgentType.SEC.value,
@@ -199,7 +300,7 @@ class TaskOrchestrator:
         """
         logger.info(
             "Creating plan from objective",
-            description=input_task.description[:100],
+            objective_length=len(input_task.description),
             session_id=input_task.session_id
         )
 
@@ -207,10 +308,12 @@ class TaskOrchestrator:
             raise RuntimeError("Planning agent not initialised; call initialize() before creating plans.")
 
         try:
-            session_id = f"session-{uuid.uuid4().hex[:8]}"
+            session_id = f"session-{uuid.uuid4().hex}"
             user_id = input_task.user_id or "default-user"
 
-            extracted_ticker = await self._extract_ticker_from_text(input_task.description)
+            extracted_ticker = (
+                await self._extract_ticker_from_text(input_task.description) if not input_task.ticker else None
+            )
             ticker = input_task.ticker or extracted_ticker
 
             logger.info(
@@ -239,47 +342,74 @@ class TaskOrchestrator:
 
             summary_type = input_task.depth or "executive"
             persona = "investment"
+            plan_id = str(uuid.uuid4())
+            staged: tuple[Plan, List[Step]] | None = None
 
-            try:
-                plan_steps = await planner.generate_plan(
-                    objective=input_task.description,
-                    files_info=[],
-                    summary_type=summary_type,
-                    persona=persona,
-                    ticker=ticker,
+            async def produce_plan() -> str:
+                nonlocal staged
+                repair_hint = ""
+                for attempt in range(2):
+                    selected_planner = planner if attempt == 0 else MAFDynamicPlanner(
+                        self.planning_agent,
+                        planning_rules=planning_rules + repair_hint,
+                    )
+                    try:
+                        plan_steps = await selected_planner.generate_plan(
+                            objective=input_task.description,
+                            files_info=[],
+                            summary_type=summary_type,
+                            persona=persona,
+                            ticker=ticker,
+                        )
+                        if not plan_steps:
+                            raise PlanParsingError("Planner returned no actionable steps")
+                        plan, steps = self._convert_plan_steps_to_models(
+                            plan_steps,
+                            input_task=input_task,
+                            session_id=session_id,
+                            user_id=user_id,
+                            ticker=ticker,
+                            plan_id=plan_id,
+                        )
+                        break
+                    except PlanCoverageError:
+                        if attempt:
+                            raise
+                        repair_hint = (
+                            "\nThe previous draft omitted explicitly requested financial ratios. "
+                            "Include a step using Fundamentals_Agent financial_ratios or Company_Agent "
+                            "get_financial_metrics, and retain every other requested task."
+                        )
+                        logger.warning("Planner omitted requested financial ratios; requesting one revised draft")
+                    except PlanParsingError as parse_error:
+                        logger.error(
+                            "Planner returned unparsable response",
+                            error_type=type(parse_error).__name__,
+                            objective_length=len(input_task.description),
+                        )
+                        if attempt:
+                            raise
+                        repair_hint = (
+                            "\nThe previous draft could not be validated. Return only complete Step lines "
+                            "in the exact required format, with valid agents, tools, parameters and dependencies "
+                            "from the catalog above. Do not add a preface, code fences, or commentary."
+                        )
+                for step in steps:
+                    await self.cosmos.add_step(step)
+                await self.prepare_approval_gates(plan, steps, include_plan=False)
+                staged = plan, steps
+                return plan_approval_digest(plan, steps)
+
+            if self.settings.require_plan_approval:
+                await self._approval_service().prepare_initial_plan(
+                    run_id=plan_id, session_id=session_id, produce=produce_plan
                 )
-            except PlanParsingError as parse_error:
-                logger.error(
-                    "Planner returned unparsable response",
-                    error=str(parse_error),
-                    objective=input_task.description[:100],
-                )
-                raise
-
-            if not plan_steps:
-                raise PlanParsingError("Planner returned no actionable steps")
-
-            plan, steps = self._convert_plan_steps_to_models(
-                plan_steps,
-                input_task=input_task,
-                session_id=session_id,
-                user_id=user_id,
-                ticker=ticker,
-            )
-
-            # Store plan and steps in Cosmos
+            else:
+                await produce_plan()
+            if staged is None:
+                raise PlanIntegrityError("Planner did not produce a complete plan")
+            plan, steps = staged
             await self.cosmos.add_plan(plan)
-            
-            for step in steps:
-                logger.info(
-                    f"Saving step to Cosmos",
-                    step_id=step.id,
-                    action=step.action[:50],
-                    agent=step.agent.value,
-                    dependencies=step.dependencies,
-                    tools=step.tools
-                )
-                await self.cosmos.add_step(step)
 
             logger.info(
                 "Plan created and stored",
@@ -296,6 +426,7 @@ class TaskOrchestrator:
                 initial_goal=plan.initial_goal,
                 summary=plan.summary,
                 overall_status=plan.overall_status,
+                revision=plan.revision,
                 human_clarification_request=plan.human_clarification_request,
                 human_clarification_response=plan.human_clarification_response,
                 total_steps=plan.total_steps,
@@ -305,6 +436,7 @@ class TaskOrchestrator:
                 ticker=plan.ticker,
                 scope=plan.scope,
                 steps=steps,
+                plan_approved=not self.settings.require_plan_approval,
                 steps_requiring_approval=sum(1 for s in steps if s.human_approval_status == HumanFeedbackStatus.REQUESTED)
             )
 
@@ -313,10 +445,111 @@ class TaskOrchestrator:
         except Exception as e:
             logger.error(
                 "Failed to create plan",
-                error=str(e),
-                description=input_task.description[:100]
+                error_type=type(e).__name__,
+                objective_length=len(input_task.description),
             )
             raise
+
+    async def _persist_new_plan(self, plan: Plan, steps: List[Step]) -> None:
+        """Publish the plan only after every step has been written successfully."""
+        for step in steps:
+            await self.cosmos.add_step(step)
+        await self.prepare_approval_gates(plan, steps)
+        await self.cosmos.add_plan(plan)
+
+    async def prepare_approval_gates(
+        self, plan: Plan, steps: List[Step], *, include_plan: bool = True
+    ) -> None:
+        """Persist pending plan and step requests before publishing their reviewed state."""
+        service = self._approval_service()
+        gates = []
+        if self.settings.require_plan_approval and include_plan:
+            gates.append(("plan_approval", plan.id, plan_approval_digest(plan, steps)))
+        gates.extend(
+            ("step_approval", step.id, step.approval_hash)
+            for step in steps
+            if step.status in {StepStatus.PLANNED, StepStatus.AWAITING_FEEDBACK, StepStatus.ACTION_REQUESTED}
+        )
+        for kind, target, payload_sha256 in gates:
+            binding = {
+                "run_id": plan.id,
+                "session_id": plan.session_id,
+                "kind": kind,
+                "target": target,
+                "payload_sha256": payload_sha256,
+            }
+            if await service.get_record(**binding) is None:
+                await service.prepare(**binding)
+
+    def _approval_service(self) -> DurableApprovalWorkflow:
+        if self.approval_workflow is None:
+            raise RuntimeError("Durable approval storage is not initialized")
+        return self.approval_workflow
+
+    def lock_plan(self, plan_id: str) -> WorkflowLease:
+        return WorkflowLease(self._approval_service().store, plan_id)
+
+    @staticmethod
+    def _check_actor(actor: ApprovalActor | None, user_id: str) -> None:
+        if actor is None or actor.identity_assurance != "backend_validated_jwt" or actor.oid != user_id:
+            logger.warning("hitl.approval.session_mismatch")
+            raise ApprovalMismatchError("Approval identity does not match the plan owner")
+
+    async def _plan_approval_record(self, plan: Plan, steps: List[Step]):
+        return await self._approval_service().get_record(
+            run_id=plan.id,
+            session_id=plan.session_id,
+            kind="plan_approval",
+            target=plan.id,
+            payload_sha256=plan_approval_digest(plan, steps),
+        )
+
+    async def handle_plan_approval(
+        self, feedback: PlanApprovalFeedback, *, actor: ApprovalActor
+    ) -> PlanWithSteps:
+        """Record one decision for the exact persisted plan before any step runs."""
+        async with self.lock_plan(feedback.plan_id) as lease:
+            plan = await self.cosmos.get_plan(feedback.plan_id, feedback.session_id)
+            steps = await self.cosmos.get_steps_by_plan(feedback.plan_id, feedback.session_id)
+            if not plan or plan.session_id != feedback.session_id or len(steps) != plan.total_steps:
+                raise PlanIntegrityError("Persisted plan has an incomplete step set")
+            self._check_actor(actor, plan.user_id)
+            if plan.overall_status != PlanStatus.IN_PROGRESS:
+                raise StepAlreadyDecidedError("Plan is not awaiting approval")
+            if any(step.status == StepStatus.EXECUTING for step in steps):
+                raise StepAlreadyDecidedError("A step is executing or requires recovery review")
+            digest = plan_approval_digest(plan, steps)
+            if (
+                len(feedback.approval_hash) != 64
+                or not all(char in "0123456789abcdef" for char in feedback.approval_hash)
+                or not hmac.compare_digest(feedback.approval_hash, digest)
+            ):
+                logger.warning("hitl.approval.session_mismatch")
+                raise ApprovalMismatchError("Plan changed; refresh and review it again")
+            await lease.begin(
+                "plan_approval",
+                session_id=plan.session_id,
+                target_id=plan.id,
+                payload_sha256=digest,
+            )
+            await self._approval_service().decide(
+                run_id=plan.id,
+                session_id=plan.session_id,
+                kind="plan_approval",
+                target=plan.id,
+                payload_sha256=digest,
+                approved=feedback.approved,
+                actor=actor,
+            )
+            if not feedback.approved:
+                plan.overall_status = PlanStatus.CANCELLED
+                await self.cosmos.update_plan(plan)
+            await lease.advance("persisted")
+            lease.unsafe = False
+        result = await self.get_plan_with_steps(feedback.plan_id, feedback.session_id)
+        if result is None:
+            raise PlanIntegrityError("Persisted plan disappeared after approval")
+        return result
 
     def _compose_planning_rules(self, objective: str) -> str:
         """Build the instruction block fed into the native planner."""
@@ -329,7 +562,16 @@ class TaskOrchestrator:
 
         objective_lower = objective.lower()
 
-        if any(
+        if (
+            _requests_financial_ratios(objective)
+            and "company profile" in objective_lower
+            and any(term in objective_lower for term in ("report", "brief", "synthes"))
+        ):
+            step_guidance = (
+                "Cover the explicitly requested company profile, financial ratios, and report as distinct "
+                "focused steps; preserve dependencies and do not omit a requested task."
+            )
+        elif any(
             keyword in objective_lower
             for keyword in ["stock quote", "current price", "get quote", "stock price"]
         ) and not any(keyword in objective_lower for keyword in ["forecast", "predict"]):
@@ -384,6 +626,14 @@ Financial Planning Rules:
 3. ONLY include steps that are explicitly required or clearly implied by the objective.
 4. Use `Parameters: {{dependencies: [step_numbers]}}` for any step that relies on prior results.
 5. Do NOT add comprehensive analysis unless the objective explicitly requests it.
+6. Preserve explicitly requested ticker, fiscal year, report type, quarter, and analysis horizon in
+   `Parameters` using ticker, year, report_type, quarter, years, days, period, interval, and
+   recommendation_type when applicable.
+7. For an explicitly requested IQ tool, include its reviewed `iq_topic`, `work_path`, or `iq_question`
+   parameters when required. `iq_question` must be exactly one of `summarize`, `key_risks`, or
+   `financial_metrics`, never free text. Never invent a work_path; it must appear exactly in the user's objective.
+   `iq_work_retrieve` is native Work IQ preview retrieval; `iq_m365_retrieve` is Microsoft 365
+   Copilot Retrieval. Neither is the Graph fetch/fetch_blob file-read tool.
 
 Available Agents and Tools:
 {chr(10).join(agent_sections)}
@@ -405,10 +655,16 @@ Formatting Requirements:
         session_id: str,
         user_id: str,
         ticker: Optional[str],
+        plan_id: Optional[str] = None,
     ) -> tuple[Plan, List[Step]]:
         """Convert parsed ``PlanStep`` objects into persisted Plan/Steps."""
 
-        plan_id = str(uuid.uuid4())
+        self._validate_plan_steps(plan_steps)
+        if _requests_financial_ratios(input_task.description) and not any(
+            step.tool in {"financial_ratios", "get_financial_metrics"} for step in plan_steps
+        ):
+            raise PlanCoverageError("Planner omitted explicitly requested financial ratios")
+        plan_id = plan_id or str(uuid.uuid4())
         order_to_step_id: Dict[int, str] = {}
         pending_dependencies: Dict[str, List[int]] = {}
         steps: List[Step] = []
@@ -422,6 +678,27 @@ Formatting Requirements:
 
             tools = [plan_step.tool] if plan_step.tool else []
             required_artifacts = self._extract_required_artifacts(plan_step.parameters)
+
+            parameters = {
+                key: value for key, value in plan_step.parameters.items()
+                if key in _STEP_CONTEXT_PARAMETERS
+            }
+            if plan_step.tool in _IQ_CAPABILITIES:
+                if ticker and "ticker" not in parameters and plan_step.tool in {"iq_foundry_filings", "iq_web_news"}:
+                    parameters["ticker"] = ticker
+                self._validate_iq_parameters(plan_step.tool, parameters)
+                if plan_step.tool in {"iq_work_read", "iq_work_retrieve", "iq_m365_retrieve"} and parameters["work_path"] not in input_task.description:
+                    raise PlanParsingError("Work resource path must be explicitly supplied in the objective")
+                if (
+                    plan_step.tool == "iq_work_retrieve"
+                    and parameters["work_path"] != (self.settings.iq_work_retrieval_scope_url or "").strip()
+                ):
+                    raise PlanParsingError("Work IQ retrieval must use the configured approved scope")
+                if (
+                    plan_step.tool == "iq_m365_retrieve"
+                    and parameters["work_path"] != (self.settings.iq_m365_retrieval_scope_url or "").strip()
+                ):
+                    raise PlanParsingError("Microsoft 365 retrieval must use the configured approved scope")
 
             step = Step(
                 id=step_id,
@@ -437,6 +714,7 @@ Formatting Requirements:
                 dependencies=[],
                 required_artifacts=required_artifacts,
                 tools=tools,
+                parameters=parameters,
             )
             steps.append(step)
 
@@ -474,10 +752,55 @@ Formatting Requirements:
         return plan, steps
 
     @staticmethod
+    def _validate_iq_parameters(tool: str, parameters: Dict[str, Any]) -> None:
+        required = {
+            "iq_foundry_filings": ("ticker", "iq_topic"),
+            "iq_web_news": ("ticker",),
+            "iq_work_read": ("work_path", "iq_question"),
+            "iq_work_retrieve": ("work_path", "iq_question"),
+            "iq_m365_retrieve": ("work_path", "iq_question"),
+            "iq_fabric_query": ("iq_question",),
+        }[tool]
+        if any(not isinstance(parameters.get(key), str) or not parameters[key].strip() for key in required):
+            raise PlanParsingError("IQ step is missing an explicitly reviewed parameter")
+        if tool == "iq_foundry_filings" and parameters["iq_topic"] not in {"risk_factors", "business_overview"}:
+            raise PlanParsingError("IQ filings step has an unsupported reviewed topic")
+        if tool in {"iq_work_read", "iq_work_retrieve", "iq_m365_retrieve", "iq_fabric_query"} and parameters["iq_question"] not in {
+            "summarize", "key_risks", "financial_metrics"
+        }:
+            raise PlanParsingError("IQ step requires a reviewed question token, not free text")
+
+    def _validate_plan_steps(self, plan_steps: List[PlanStep]) -> None:
+        """Reject unknown tools and dependency edges rather than silently dropping them."""
+        orders = [step.order for step in plan_steps]
+        if not orders or any(order <= 0 for order in orders) or len(set(orders)) != len(orders):
+            raise PlanParsingError("Plan step numbers must be positive and unique")
+        known_orders = set(orders)
+        for step in plan_steps:
+            agent = self.available_agents.get(step.agent)
+            if not agent:
+                raise PlanParsingError("Plan references an unknown agent")
+            if step.tool not in agent.get("tools", []):
+                raise PlanParsingError("Plan references an unsupported tool")
+            try:
+                validate_tool_parameters(step.tool, step.parameters)
+            except (TypeError, ValueError) as exc:
+                raise PlanParsingError(str(exc)) from None
+            if step.tool == "iq_work_retrieve" and not self._work_retrieval_enabled():
+                raise PlanParsingError("Work IQ preview retrieval is not approved or enabled")
+            if step.tool == "iq_m365_retrieve" and not self._m365_retrieval_enabled():
+                raise PlanParsingError("Microsoft 365 retrieval is not approved or enabled")
+            dependencies = self._extract_dependency_orders(step.parameters)
+            if any(dependency not in known_orders or dependency >= step.order for dependency in dependencies):
+                raise PlanParsingError("Plan contains an unresolved or non-prior dependency")
+
+    @staticmethod
     def _extract_dependency_orders(parameters: Dict[str, Any]) -> List[int]:
         """Extract dependency orders from planner parameters."""
-        raw = parameters.get("dependencies") or parameters.get("dependency")
-        if not raw:
+        raw = parameters.get("dependencies")
+        if raw is None:
+            raw = parameters.get("dependency")
+        if raw is None or raw == "" or raw == []:
             return []
 
         if isinstance(raw, list):
@@ -490,9 +813,11 @@ Formatting Requirements:
         orders: List[int] = []
         for item in candidates:
             try:
+                if isinstance(item, bool) or (isinstance(item, float) and not item.is_integer()):
+                    raise ValueError
                 orders.append(int(item))
-            except (TypeError, ValueError):
-                continue
+            except (TypeError, ValueError) as exc:
+                raise PlanParsingError("Plan contains an invalid dependency") from exc
         return orders
 
     @staticmethod
@@ -533,7 +858,10 @@ Formatting Requirements:
 
             # Get all steps for this plan
             steps = await self.cosmos.get_steps_by_plan(plan_id, session_id)
+            if len(steps) != plan.total_steps:
+                raise PlanIntegrityError("Persisted plan has an incomplete step set")
 
+            approval = await self._plan_approval_record(plan, steps) if self.settings.require_plan_approval else None
             # Create PlanWithSteps response
             plan_with_steps = PlanWithSteps(
                 id=plan.id,
@@ -542,6 +870,7 @@ Formatting Requirements:
                 user_id=plan.user_id,
                 summary=plan.summary,
                 overall_status=plan.overall_status,
+                revision=plan.revision,
                 human_clarification_request=plan.human_clarification_request,
                 human_clarification_response=plan.human_clarification_response,
                 total_steps=plan.total_steps,
@@ -550,7 +879,16 @@ Formatting Requirements:
                 timestamp=plan.timestamp,
                 ticker=plan.ticker,
                 scope=plan.scope,
-                steps=steps
+                steps=steps,
+                plan_approved=not self.settings.require_plan_approval or bool(
+                    approval and approval.decision == "approved"
+                ),
+                plan_approver=(approval.approver_upn or approval.approver_oid) if approval else None,
+                steps_requiring_approval=sum(
+                    1 for step in steps
+                    if step.human_approval_status == HumanFeedbackStatus.REQUESTED
+                    and step.status in {StepStatus.PLANNED, StepStatus.AWAITING_FEEDBACK, StepStatus.ACTION_REQUESTED}
+                ),
             )
 
             logger.info(
@@ -564,14 +902,36 @@ Formatting Requirements:
         except Exception as e:
             logger.error(
                 "Failed to retrieve plan",
-                error=str(e),
+                error_type=type(e).__name__,
                 plan_id=plan_id
             )
             raise
 
     async def handle_step_approval(
         self,
-        feedback: HumanFeedback
+        feedback: HumanFeedback,
+        *,
+        actor: Optional[ApprovalActor] = None,
+        assertion: Optional[str] = None,
+    ) -> ActionResponse:
+        """Serialize plan mutations across processes and audit the decision before execution."""
+        if not feedback.step_id:
+            raise ValueError("step_id is required")
+        key = (feedback.session_id, feedback.step_id)
+        lock = self._approval_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            async with self.lock_plan(feedback.plan_id) as lease:
+                return await self._handle_step_approval_locked(
+                    feedback, actor=actor, assertion=assertion, lease=lease
+                )
+
+    async def _handle_step_approval_locked(
+        self,
+        feedback: HumanFeedback,
+        *,
+        actor: Optional[ApprovalActor],
+        assertion: Optional[str],
+        lease: WorkflowLease,
     ) -> ActionResponse:
         """
         Handle human approval/rejection of a step and execute if approved.
@@ -594,6 +954,66 @@ Formatting Requirements:
             step = await self.cosmos.get_step(feedback.step_id, feedback.session_id)
             if not step:
                 raise ValueError(f"Step {feedback.step_id} not found")
+            if step.plan_id != feedback.plan_id or step.session_id != feedback.session_id:
+                raise ValueError("Step does not belong to the requested plan and session")
+            plan = await self.cosmos.get_plan(feedback.plan_id, feedback.session_id)
+            steps = await self.cosmos.get_steps_by_plan(feedback.plan_id, feedback.session_id)
+            if not plan or len(steps) != plan.total_steps:
+                raise PlanIntegrityError("Persisted plan has an incomplete step set")
+            self._check_actor(actor, plan.user_id)
+            if plan.overall_status != PlanStatus.IN_PROGRESS:
+                raise StepAlreadyDecidedError("Plan is not in progress")
+            if any(candidate.status == StepStatus.EXECUTING for candidate in steps):
+                raise StepAlreadyDecidedError("A step is executing or requires recovery review")
+            if step.user_id != plan.user_id:
+                raise ApprovalMismatchError("Step owner does not match the plan")
+            if self.settings.require_plan_approval:
+                plan_approval = await self._plan_approval_record(plan, steps)
+                if plan_approval is None or plan_approval.decision != "approved":
+                    raise ApprovalMismatchError("Review and approve the current plan first")
+            if step.status not in {
+                StepStatus.PLANNED, StepStatus.AWAITING_FEEDBACK, StepStatus.ACTION_REQUESTED, StepStatus.APPROVED
+            }:
+                raise StepAlreadyDecidedError("Step has already been decided or is executing")
+            approval_hash = feedback.approval_hash or ""
+            if len(approval_hash) != 64 or not all(char in "0123456789abcdef" for char in approval_hash) or not hmac.compare_digest(
+                approval_hash, step.approval_hash
+            ):
+                logger.warning("hitl.approval.session_mismatch")
+                raise ApprovalMismatchError("Step changed or approval is missing; refresh and review it again")
+            if feedback.updated_action is not None and feedback.updated_action != step.action:
+                raise ApprovalMismatchError("Save and review the changed action before approving")
+            if feedback.approved and feedback.human_feedback not in (None, step.human_feedback):
+                raise ApprovalMismatchError("Save and review feedback before approving")
+            if "iq_work_retrieve" in step.tools and (
+                len(step.tools) != 1
+                or not self._work_retrieval_enabled()
+                or step.parameters.get("work_path") != (self.settings.iq_work_retrieval_scope_url or "").strip()
+            ):
+                raise ApprovalMismatchError("Work IQ preview retrieval is not approved for this reviewed scope")
+            if "iq_m365_retrieve" in step.tools and (
+                len(step.tools) != 1
+                or not self._m365_retrieval_enabled()
+                or step.parameters.get("work_path") != (self.settings.iq_m365_retrieval_scope_url or "").strip()
+            ):
+                raise ApprovalMismatchError("Microsoft 365 retrieval is not approved for this reviewed scope")
+
+            if feedback.approved:
+                for tool in step.tools:
+                    try:
+                        validate_tool_parameters(tool, step.parameters)
+                    except (TypeError, ValueError) as exc:
+                        raise ApprovalMismatchError(str(exc)) from None
+                deps_met, dep_reason = await self._check_dependencies(step)
+                if not deps_met:
+                    return ActionResponse(
+                        step_id=step.id,
+                        plan_id=step.plan_id,
+                        session_id=step.session_id,
+                        success=False,
+                        result=f"Cannot execute step: {dep_reason}",
+                        metadata={"dependencies_unmet": True, "reason": dep_reason},
+                    )
 
             logger.info(
                 "Step retrieved from Cosmos",
@@ -604,53 +1024,62 @@ Formatting Requirements:
                 tools=step.tools
             )
 
-            # Update step based on feedback
-            if feedback.approved:
-                # Execute the step using framework patterns
-                result = await self._execute_step(step, feedback)
-                
-                # Update step status to completed
-                step.status = StepStatus.COMPLETED
-                step.agent_reply = str(result.result) if result.result else None
-                
-                await self.cosmos.update_step(step)
+            result: ActionResponse | None = None
 
-                logger.info(
-                    "Step executed successfully",
-                    step_id=step.id,
-                    agent=step.agent.value  # Use agent.value to get string
-                )
-
-                # Check if all steps are complete and update plan status
+            async def apply_decision() -> None:
+                nonlocal result
+                await lease.advance("audit_recorded")
+                if feedback.approved:
+                    await lease.advance("executing")
+                    reviewed_feedback = feedback.model_copy(update={"human_feedback": step.human_feedback})
+                    result = await self._execute_step(
+                        step, reviewed_feedback, actor=actor, assertion=assertion
+                    )
+                    if result.success:
+                        logger.info("Step executed successfully", step_id=step.id, agent=step.agent.value)
+                    else:
+                        logger.warning("Step execution did not succeed", step_id=step.id)
+                else:
+                    step.status = StepStatus.REJECTED
+                    step.human_approval_status = HumanFeedbackStatus.REJECTED
+                    step.agent_reply = feedback.human_feedback or "Rejected by user"
+                    await self.cosmos.update_step(step)
+                    result = ActionResponse(
+                        step_id=step.id,
+                        plan_id=step.plan_id,
+                        session_id=feedback.session_id,
+                        success=True,
+                        result="Step rejected by user",
+                        metadata={"feedback": feedback.human_feedback},
+                    )
                 await self._update_plan_status_if_complete(step.plan_id, step.session_id)
+                await lease.advance("persisted")
 
-                return result
-
-            else:
-                # Step was rejected
-                step.status = StepStatus.REJECTED
-                step.agent_reply = feedback.human_feedback or "Rejected by user"
-                
-                await self.cosmos.update_step(step)
-
-                logger.info("Step rejected", step_id=step.id)
-
-                # Check if all steps are complete/rejected and update plan status
-                await self._update_plan_status_if_complete(step.plan_id, step.session_id)
-
-                return ActionResponse(
-                    step_id=step.id,
-                    plan_id=step.plan_id,
-                    session_id=feedback.session_id,
-                    success=False,
-                    result="Step rejected by user",
-                    metadata={"feedback": feedback.human_feedback}
-                )
+            await lease.begin(
+                "step_approval",
+                session_id=plan.session_id,
+                target_id=step.id,
+                payload_sha256=approval_hash,
+            )
+            await self._approval_service().decide(
+                run_id=plan.id,
+                session_id=plan.session_id,
+                kind="step_approval",
+                target=step.id,
+                payload_sha256=approval_hash,
+                approved=feedback.approved,
+                actor=actor,
+                after_audit=apply_decision,
+            )
+            if result is None:
+                raise RuntimeError("Approval workflow did not apply the decision")
+            lease.unsafe = False
+            return result
 
         except Exception as e:
             logger.error(
                 "Failed to handle step approval",
-                error=str(e),
+                error_type=type(e).__name__,
                 step_id=feedback.step_id
             )
             raise
@@ -683,14 +1112,14 @@ Formatting Requirements:
                 if dep_step.status == StepStatus.COMPLETED:
                     continue  # Dependency met successfully
                 elif dep_step.status == StepStatus.REJECTED:
-                    rejected_dependencies.append(f"{dep_step.action[:50]}")
+                    rejected_dependencies.append(dep_id)
                     continue  # Dependency rejected, but allow user to proceed if they approve
                 else:
                     # Dependency is still pending/planned/running
-                    unmet_dependencies.append(f"{dep_step.action[:50]} (Status: {dep_step.status})")
+                    unmet_dependencies.append(f"{dep_id} (Status: {dep_step.status})")
                     
             except Exception as e:
-                logger.warning(f"Could not find dependency step {dep_id}", error=str(e))
+                logger.warning("Could not find dependency step", step_id=dep_id, error_type=type(e).__name__)
                 unmet_dependencies.append(f"Unknown step {dep_id}")
         
         if unmet_dependencies:
@@ -729,9 +1158,12 @@ Formatting Requirements:
         for dep_id in step.dependencies:
             try:
                 dep_step = await self.cosmos.get_step(dep_id, step.session_id)
+                if dep_step.status == StepStatus.REJECTED:
+                    continue
+                before = len(all_artifacts)
                 logger.info(
                     f"Processing dependency step {dep_id}",
-                    dep_action=dep_step.action[:50],
+                    action_length=len(dep_step.action),
                     dep_agent=dep_step.agent.value,
                     dep_status=dep_step.status,
                     has_reply=bool(dep_step.agent_reply),
@@ -775,9 +1207,14 @@ Formatting Requirements:
                         tools=dep_step.tools,
                         content_length=len(dep_step.agent_reply)
                     )
+                if len(all_artifacts) == before:
+                    raise DataUnavailableError("research")
                     
+            except DataUnavailableError:
+                raise
             except Exception as e:
-                logger.error(f"Could not retrieve artifacts from dependency step {dep_id}", error=str(e), exc_info=True)
+                logger.error("Could not retrieve dependency artifacts", step_id=dep_id, error_type=type(e).__name__)
+                raise DataUnavailableError("research") from None
         
         logger.info(
             f"Total artifacts collected",
@@ -891,7 +1328,6 @@ Formatting Requirements:
                     agent=prev_step.agent.value,
                     tools=prev_step.tools,
                     content_length=len(prev_step.agent_reply),
-                    content_preview=prev_step.agent_reply[:100] if prev_step.agent_reply else ""
                 )
         
         logger.info(
@@ -905,7 +1341,10 @@ Formatting Requirements:
     async def _execute_step(
         self,
         step: Step,
-        feedback: HumanFeedback
+        feedback: HumanFeedback,
+        *,
+        actor: Optional[ApprovalActor] = None,
+        assertion: Optional[str] = None,
     ) -> ActionResponse:
         """
         Execute a single plan step using native MAF agents.
@@ -926,7 +1365,7 @@ Formatting Requirements:
             "Executing step",
             step_id=step.id,
             agent=step.agent.value,
-            description=step.action[:100],
+            action_length=len(step.action),
             dependencies=step.dependencies,
             num_dependencies=len(step.dependencies) if step.dependencies else 0,
             tools=step.tools
@@ -967,12 +1406,21 @@ Formatting Requirements:
             
             # Build task description and context with ticker
             task, context = await self._build_task_and_context_from_step(step, feedback)
+            if step.tools:
+                context["planned_tools"] = list(step.tools)
+            if assertion and (_contains_assertion(task, assertion) or _contains_assertion(context, assertion)):
+                raise ValueError("A delegated assertion cannot enter checkpointed workflow input")
             
             # Add comprehensive context based on agent type
             if self._is_synthesis_agent(step):
                 # Synthesis agents (Forecaster, Report) need ALL previous step outputs
                 session_ctx = await self._get_session_context(step)
                 context.update(session_ctx)
+                if not any(
+                    context.get(key)
+                    for key in ("session_context", "dependency_artifacts", "previous_results", "artifacts")
+                ):
+                    raise DataUnavailableError("research")
                 logger.info(
                     "Added comprehensive session context for synthesis agent",
                     step_id=step.id,
@@ -995,17 +1443,20 @@ Formatting Requirements:
                 ticker=context.get('ticker'),
                 context_keys=list(context.keys())
             )
+            self._validate_required_artifacts(step, context)
 
             # Get tools for the agent(s) involved
             tools = self._get_tools_for_step(step)
             if tools and "requested_tools" not in context:
                 context["requested_tools"] = tools
 
-            # Determine if step requires multi-agent collaboration
-            requires_collaboration = self._requires_multi_agent_collaboration(step)
+            # A reviewed plan step names one agent; do not infer additional unapproved agents.
+            requires_collaboration = False
             
             # Update step status to EXECUTING and add progress message
             step.status = StepStatus.EXECUTING
+            step.human_approval_status = HumanFeedbackStatus.ACCEPTED
+            step.human_feedback = feedback.human_feedback
             await self.cosmos.update_step(step)
             logger.info(
                 "Step status updated to EXECUTING",
@@ -1032,7 +1483,7 @@ Formatting Requirements:
                 "Progress message stored",
                 step_id=step.id,
                 message_id=progress_message.id,
-                content_preview=progress_message.content[:50]
+                content_length=len(progress_message.content),
             )
             
             span_attributes = {
@@ -1057,19 +1508,52 @@ Formatting Requirements:
                     if value is not None:
                         span.set_attribute(key, value)
 
-                if not requires_collaboration and agent_instance and hasattr(agent_instance, "process"):
+                if any(tool in _IQ_CAPABILITIES for tool in step.tools):
+                    if len(step.tools) != 1 or actor is None:
+                        raise ValueError("An IQ step must name exactly one reviewed tool")
+                    from .iq_step_resolver import resolve_iq_step
+
+                    iq_result = await resolve_iq_step(step, actor, assertion)
+                    if (
+                        iq_result is None
+                        or not isinstance(iq_result.text, str)
+                        or not iq_result.text.strip()
+                        or not isinstance(iq_result.metadata, dict)
+                    ):
+                        raise DataUnavailableError("research")
+                    metadata_json = json.dumps(iq_result.metadata, ensure_ascii=False)
+                    if assertion and (assertion in iq_result.text or assertion in metadata_json):
+                        raise RuntimeError("IQ result contained a delegated assertion")
+                    result = SimpleNamespace(result=iq_result.text, metadata=iq_result.metadata)
+                    span.set_attribute("maf.execution_mode", "reviewed_iq_tool")
+                elif not requires_collaboration and agent_instance and hasattr(agent_instance, "process"):
+                    if assertion and (_contains_assertion(task, assertion) or _contains_assertion(context, assertion)):
+                        raise ValueError("A delegated assertion cannot enter checkpointed workflow input")
                     logger.info(
-                        "Executing via direct agent.process call",
+                        "Executing approved specialist in checkpointed sequential workflow",
                         agent_name=agent_name,
                         ticker=ticker,
-                        task_preview=task[:100],
+                        task_length=len(task),
                     )
-                    result_text = await agent_instance.process(task, context, session_id=feedback.session_id)
-                    span.set_attribute("maf.execution_mode", "direct_process")
+                    execution_storage = self._approval_service().checkpoint_storage(
+                        step.plan_id,
+                        f"step-execution:{step.id}:{feedback.approval_hash}",
+                        feedback.session_id,
+                    )
+                    result_text = await run_approved_step(
+                        agent_instance,
+                        task,
+                        context,
+                        session_id=feedback.session_id,
+                        storage=execution_storage,
+                    )
+                    if assertion and assertion in result_text:
+                        raise ValueError("A delegated assertion cannot enter a workflow result")
+                    span.set_attribute("maf.execution_mode", "sequential_workflow")
                     result = SimpleNamespace(
                         result=result_text or "",
                         metadata={
-                            "mode": "direct_process",
+                            "mode": "sequential_workflow",
                             "agent": agent_name,
                             "tools": tools,
                         },
@@ -1125,8 +1609,10 @@ Formatting Requirements:
             )
 
             await self.cosmos.add_message(message)
-            
-            # Update step status to COMPLETED
+
+            # The step is the authoritative commit marker for this exact message.
+            step.agent_reply = str(result.result)
+            step.result_message_id = message.id
             step.status = StepStatus.COMPLETED
             await self.cosmos.update_step(step)
 
@@ -1146,11 +1632,10 @@ Formatting Requirements:
             )
 
         except Exception as e:
-            logger.error(
-                "Step execution failed",
-                error=str(e),
-                step_id=step.id,
-                agent=step.agent.value  # Use agent.value
+            logger.error("Step execution failed", error_type=type(e).__name__, step_id=step.id, agent=step.agent.value)
+            safe_error = (
+                str(e) if isinstance(e, DataUnavailableError)
+                else "Step execution failed. Check provider access and backend logs."
             )
 
             # Store error message
@@ -1161,7 +1646,7 @@ Formatting Requirements:
                 user_id=step.user_id,  # Add user_id
                 plan_id=step.plan_id,
                 step_id=step.id,
-                content=f"Error: {str(e)}",
+                content=safe_error,
                 source=step.agent.value,  # Use 'source' not 'agent_name'
                 message_type="error",
                 created_at=datetime.utcnow(),
@@ -1172,6 +1657,8 @@ Formatting Requirements:
             
             # Update step status to FAILED
             step.status = StepStatus.FAILED
+            step.agent_reply = None
+            step.result_message_id = None
             await self.cosmos.update_step(step)
 
             return ActionResponse(
@@ -1180,8 +1667,22 @@ Formatting Requirements:
                 session_id=feedback.session_id,
                 success=False,
                 result=None,
-                error=str(e)
+                error=safe_error
             )
+
+    @staticmethod
+    def _validate_required_artifacts(step: Step, context: Dict[str, Any]) -> None:
+        if not step.required_artifacts:
+            return
+        available: set[str] = set()
+        for key in ("dependency_artifacts", "session_context", "artifacts"):
+            for artifact in context.get(key) or []:
+                if not isinstance(artifact, dict) or not (artifact.get("content") or artifact.get("output")):
+                    continue
+                available.update(str(value) for value in (artifact.get("type"), artifact.get("agent")) if value)
+                available.update(str(tool) for tool in (artifact.get("tools") or []))
+        if any(required not in available for required in step.required_artifacts):
+            raise DataUnavailableError("research")
 
     async def _execute_via_workflow(
         self,
@@ -1201,15 +1702,17 @@ Formatting Requirements:
             "Starting workflow execution",
             agents=list(agent_names),
             concurrent=concurrent and len(agent_names) > 1,
-            prompt_preview=prompt[:200],
+            prompt_length=len(prompt),
         )
 
         if concurrent and len(agent_names) > 1:
-            workflow_result = await self.orchestrator.run_concurrent(agent_names, prompt)
+            workflow_result = await self.orchestrator.run_concurrent(agent_names, prompt, context=context)
         else:
-            workflow_result = await self.orchestrator.run_sequential(agent_names, prompt)
+            workflow_result = await self.orchestrator.run_sequential(agent_names, prompt, context=context)
 
-        text = workflow_result.last_text()
+        text = "\n\n".join(message.text for message in workflow_result.messages if message.text and message.text.strip())
+        if not text:
+            raise RuntimeError("Workflow returned no output")
         logger.info(
             "Workflow execution finished",
             agents=list(agent_names),
@@ -1294,6 +1797,8 @@ Formatting Requirements:
             if not steps:
                 logger.warning("No steps found for plan", plan_id=plan_id)
                 return
+            if len(steps) != plan.total_steps:
+                raise PlanIntegrityError("Persisted plan has an incomplete step set")
             
             # Count step statuses
             total_steps = len(steps)
@@ -1319,12 +1824,13 @@ Formatting Requirements:
             # Determine overall plan status
             if finished_steps == total_steps:
                 # All steps have reached a terminal state
-                if failed_steps > 0 and completed_steps == 0:
-                    # All steps failed (none completed) - mark as FAILED
+                if failed_steps > 0:
                     plan.overall_status = PlanStatus.FAILED
-                    logger.info("Plan failed - all steps failed", plan_id=plan_id, failed=failed_steps)
+                    logger.info("Plan failed - one or more steps failed", plan_id=plan_id, failed=failed_steps)
+                elif rejected_steps == total_steps:
+                    plan.overall_status = PlanStatus.CANCELLED
+                    logger.info("Plan cancelled - all steps were rejected", plan_id=plan_id)
                 else:
-                    # At least some steps completed, or mix of completed/rejected - mark as COMPLETED
                     plan.overall_status = PlanStatus.COMPLETED
                     logger.info("Plan completed", 
                               plan_id=plan_id, 
@@ -1344,7 +1850,8 @@ Formatting Requirements:
                        total=total_steps)
             
         except Exception as e:
-            logger.error("Failed to update plan status", plan_id=plan_id, error=str(e))
+            logger.error("Failed to update plan status", plan_id=plan_id, error_type=type(e).__name__)
+            raise
 
     async def _build_task_and_context_from_step(
         self,
@@ -1411,6 +1918,7 @@ Formatting Requirements:
         
         # Add the main action
         task_parts.append(step.action)
+        context.update({key: value for key, value in step.parameters.items() if key in _STEP_CONTEXT_PARAMETERS})
 
         # Add user feedback/clarification if provided
         if feedback.human_feedback:
@@ -1429,7 +1937,7 @@ Formatting Requirements:
 
     def _get_tools_for_step(self, step: Step) -> List[str]:
         """
-        Get the list of tools available for a step based on the agent(s) involved.
+        Return the reviewed tools, or the agent's capabilities for a legacy step.
         
         Args:
             step: The step to get tools for
@@ -1437,23 +1945,13 @@ Formatting Requirements:
         Returns:
             List of tool names
         """
-        # Get tools for the primary agent
+        if step.tools:
+            return list(step.tools)
+
+        # Legacy steps without a recorded tool retain the agent's available capabilities.
         agent_name = step.agent.value
         agent_info = self.available_agents.get(agent_name, {})
-        tools = agent_info.get("tools", [])
-        
-        # If collaboration is required, also include tools from other agents
-        if self._requires_multi_agent_collaboration(step):
-            # Get all agents that might collaborate
-            collaborating_agents = self._select_collaborating_agents(step)
-            for collab_agent_name in collaborating_agents:
-                if collab_agent_name != agent_name:
-                    collab_agent_info = self.available_agents.get(collab_agent_name, {})
-                    collab_tools = collab_agent_info.get("tools", [])
-                    tools.extend(collab_tools)
-            
-            # Deduplicate tools
-            tools = list(set(tools))
+        tools = [tool for tool in agent_info.get("tools", []) if tool not in _IQ_CAPABILITIES]
         
         logger.info(
             f"Tools for step",
@@ -1477,7 +1975,7 @@ Formatting Requirements:
         forecaster_tools = ForecasterAgent.get_tools_info()
         forecaster_tools_list = [f"{name}: {info['description']}" for name, info in forecaster_tools.items()]
         
-        return {
+        agents = {
             AgentType.COMPANY.value: {
                 "type": AgentType.COMPANY,
                 "description": "Company intelligence via Yahoo Finance MCP Server and FMP API",
@@ -1536,6 +2034,40 @@ Formatting Requirements:
                 ]
             }
         }
+        flags = load_feature_flags(load_iq_flags_environment())
+        for tool, (agent, flag, description) in _IQ_CAPABILITIES.items():
+            if (
+                flags.values[flag]
+                and (tool != "iq_work_retrieve" or self._work_retrieval_enabled(flags))
+                and (tool != "iq_m365_retrieve" or self._m365_retrieval_enabled(flags))
+            ):
+                agents[agent.value]["tools"].append(tool)
+                agents[agent.value]["tools_detailed"].append(f"{tool}: {description}")
+        return agents
+
+    def _work_retrieval_enabled(self, flags: Any = None) -> bool:
+        flags = flags or load_feature_flags(load_iq_flags_environment())
+        return bool(
+            flags.values["IQ_WORK_ENABLED"]
+            and flags.values["IQ_WORK_BOUNDARY_SIGNOFF"]
+            and flags.values["ALLOW_EXTERNAL_DATA_BOUNDARY"]
+            and flags.values["FEATURE_WORK_IQ_PREVIEW"]
+            and (self.settings.iq_work_retrieval_scope_url or "").strip()
+            and (self.settings.iq_work_retrieval_preview_acceptance_id or "").strip()
+            and (self.settings.iq_work_retrieval_exception_id or "").strip()
+        )
+
+    def _m365_retrieval_enabled(self, flags: Any = None) -> bool:
+        flags = flags or load_feature_flags(load_iq_flags_environment())
+        return bool(
+            flags.values["IQ_WORK_ENABLED"]
+            and flags.values["IQ_WORK_BOUNDARY_SIGNOFF"]
+            and flags.values["ALLOW_EXTERNAL_DATA_BOUNDARY"]
+            and flags.values["IQ_M365_RETRIEVAL_ENABLED"]
+            and (self.settings.iq_m365_retrieval_scope_url or "").strip()
+            and (self.settings.iq_m365_retrieval_consent_ref or "").strip()
+            and approved_documents_configured(self.settings.iq_m365_retrieval_approved_documents)
+        )
     
     async def _extract_ticker_from_text(self, text: str) -> Optional[str]:
         """
@@ -1557,24 +2089,10 @@ Return only the ticker symbol in uppercase, or "NONE" if no company/ticker is me
 
 Ticker:"""
 
-            # Use the V2 ticker extraction agent from factory
-            ticker_agent_client = self.agent_factory.get_agent_client("ticker_extraction")
-            
-            logger.info(
-                "[AGENT_CREATION_DEBUG] Using V2 ticker extraction agent",
-                has_agent_name=hasattr(ticker_agent_client, 'agent_name') and ticker_agent_client.agent_name is not None,
-                agent_name=getattr(ticker_agent_client, 'agent_name', None)
-            )
-            
-            # Create messages for the chat (system prompt is in V2 agent definition)
-            messages = [
-                ChatMessage(role=Role.USER, text=extraction_prompt)
-            ]
-            
-            # Call the agent client using get_response with low temperature for consistency
-            # Note: Azure AI requires minimum 16 tokens for max_completion_tokens
-            response = await ticker_agent_client.get_response(messages=messages, max_tokens=20)
-            
+            # GA stateless agent (fast role) built by the keyless Foundry/APIM factory
+            ticker_agent = self.agent_factory.create_chat_agent("ticker_extraction")
+            response = await ticker_agent.run([Message("user", [extraction_prompt])])
+
             # Extract ticker from response and clean it thoroughly
             raw_response = response.text.strip()
             # Remove any common prefixes/suffixes the LLM might add
@@ -1588,21 +2106,18 @@ Ticker:"""
                 logger.info(
                     "LLM extracted ticker from text",
                     ticker=ticker,
-                    original_text=text[:100],
-                    raw_llm_response=raw_response
+                    input_length=len(text),
                 )
                 return ticker
             
             logger.info(
                 "No valid ticker extracted by LLM", 
-                text=text[:100], 
-                llm_response=raw_response,
-                cleaned_ticker=ticker
+                input_length=len(text),
             )
             return None
             
         except Exception as e:
-            logger.error("Failed to extract ticker using LLM", error=str(e), text=text[:100], exc_info=True)
+            logger.error("Failed to extract ticker using LLM", error_type=type(e).__name__, input_length=len(text))
             return None
 
     def _get_available_tools(self) -> List[str]:

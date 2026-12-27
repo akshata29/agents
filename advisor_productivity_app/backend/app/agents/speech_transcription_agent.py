@@ -1,479 +1,482 @@
-"""
-Speech Transcription Agent
+"""Speech transcription agent (GA, P02-T04): keyless Azure AI Speech with Microsoft Entra token authentication.
 
-Real-time speech-to-text transcription optimized for financial advisory conversations.
-Supports speaker diarization, financial terminology, and live streaming.
-MAF-compatible agent implementation.
+Authentication
+    ``SpeechConfig(endpoint=<custom-subdomain URL>, token_credential=<synchronous Entra TokenCredential>)``. The Speech SDK
+    calls the credential itself (``get_token("https://cognitiveservices.azure.com/.default")``) whenever it needs a token,
+    including the periodic renewal of a long-running session, so nothing here handles, caches or logs a bearer token. There
+    is **no** subscription key, key credential, connection string or region+key fallback: a missing endpoint/credential is
+    an explicit :class:`SpeechNotConfigured` denial.
+
+Privacy (COND-PRIV-01 / COND-PRIV-02)
+    * Service-side audio/transcript logging is explicitly OFF.
+    * The only thing this module ever holds in clear text is a :class:`RawSegment` (``repr`` hides the text). It exists in
+      process memory until the caller hands it to the managed PII service; it is never logged, persisted, returned or
+      forwarded, and nothing is written to local disk.
+    * ``transcribe_file`` returns **redacted** segments only; a segment the PII service refuses is quarantined (dropped and
+      counted), never forwarded.
+    * Live capture requires ``recording_notice_acknowledged is True`` (checked before any audio resource is created).
+
+The Speech SDK is imported lazily so the rest of the application (text analysis) still starts on a platform where the
+native Speech libraries are missing; Speech is then reported as unavailable rather than crashing the process.
 """
+
+from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-from pathlib import Path
-from typing import Dict, Any, List, Optional, AsyncIterable
-from datetime import datetime
+import os
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
 import structlog
+from accelerator_common.identity.credentials import KeylessCredentialRequired, require_keyless_credential
 
-# Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentRunResponseUpdate, AgentThread
-
-# Azure Speech imports
-from azure.cognitiveservices.speech import (
-    SpeechConfig,
-    SpeechRecognizer,
-    AudioConfig,
-    ResultReason,
-    CancellationReason,
-    PropertyId,
-    OutputFormat,
-    ProfanityOption,
-    ServicePropertyChannel,
-    audio
-)
+from ..privacy.redacted import PiiRedactionDenied, RedactedSegment, safe_speaker_label
+from .common import utc_now_iso
 
 logger = structlog.get_logger(__name__)
 
+#: Ticks per second used by the Speech SDK for ``offset``/``duration`` (100 ns units).
+_TICKS_PER_SECOND = 10_000_000
 
-class SpeechTranscriptionAgent(BaseAgent):
-    """
-    MAF-compatible agent for real-time speech transcription.
-    
-    Capabilities:
-    - Real-time audio transcription via Azure Speech-to-Text
-    - Speaker diarization (Advisor vs. Client)
-    - Financial terminology optimization
-    - Word-level timestamps
-    - Continuous recognition for long sessions
-    - High accuracy with confidence scores
-    """
-    
+#: Financial terminology hints (improves recognition of domain vocabulary; static, contains no client data).
+FINANCIAL_PHRASES = (
+    "401k", "IRA", "Roth IRA", "mutual fund", "ETF", "index fund",
+    "stock portfolio", "bond allocation", "asset allocation",
+    "risk tolerance", "market volatility", "diversification",
+    "retirement planning", "estate planning", "tax planning",
+    "capital gains", "dividend yield", "expense ratio",
+    "rebalancing", "dollar cost averaging", "fiduciary",
+    "annuity", "beneficiary", "securities", "SEC", "FINRA",
+)
+
+_ADVISOR_INDICATORS = (
+    "let me explain", "i recommend", "based on your", "we can",
+    "our recommendation", "the market", "your portfolio",
+    "risk tolerance", "investment objective", "financial goals",
+)
+_CLIENT_INDICATORS = (
+    "i want", "i'm concerned", "my retirement", "my savings",
+    "i think", "i feel", "can you", "what about",
+    "i don't understand", "my account", "my 401k",
+)
+
+
+class RecordingNoticeRequired(PermissionError):
+    """Raised when live audio capture is attempted without an acknowledged recording notice."""
+
+
+class SpeechNotConfigured(RuntimeError):
+    """Azure AI Speech cannot be used (endpoint/credential/SDK missing). ``reason`` is a content-free code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class SpeechServiceError(RuntimeError):
+    """The Speech service reported an error. ``reason`` is a content-free code (never the service's message)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def load_speech_sdk() -> Any:
+    """Import the Speech SDK on demand (see the module docstring)."""
+    try:
+        import azure.cognitiveservices.speech as sdk  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - missing wheel / missing native library
+        raise SpeechNotConfigured("speech_sdk_unavailable") from None
+    return sdk
+
+
+@dataclass(frozen=True)
+class RawSegment:
+    """RAW recognition output - in-memory only. Never log, persist, return or forward it; redact it first."""
+
+    text: str = field(repr=False)
+    confidence: Optional[float] = None
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    speaker: str = "unknown"
+    timestamp: Optional[str] = None
+    segment_id: Optional[str] = None
+
+    def __str__(self) -> str:  # pragma: no cover - defensive: never render the text
+        return f"RawSegment(chars={len(self.text)})"
+
+    def for_redaction(self) -> Dict[str, Any]:
+        """The only sanctioned consumer is ``PiiRedactionService.redact_segments``."""
+        return {
+            "text": self.text,
+            "speaker": self.speaker,
+            "timestamp": self.timestamp,
+            "confidence": self.confidence,
+            "start_time": self.start_time,
+            "end_time": self.end_time,
+            "segment_id": self.segment_id,
+        }
+
+
+def _cancellation_code(error_code: Any) -> str:
+    name = getattr(error_code, "name", None) or str(error_code or "")
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in str(name)).strip("_").lower()
+    return f"speech_{cleaned}" if cleaned and cleaned != "noerror" else "speech_error"
+
+
+class SpeechStream:
+    """A live recognizer plus its push stream. Audio goes in through :meth:`write`; text leaves only via callbacks."""
+
+    def __init__(self, recognizer: Any, push_stream: Any) -> None:
+        self.recognizer = recognizer
+        self._push_stream = push_stream
+        self._closed = False
+
+    def write(self, pcm: bytes) -> None:
+        """Push raw PCM (16 kHz, 16-bit, mono) to the recogniser."""
+        if not self._closed:
+            self._push_stream.write(pcm)
+
+    def start(self) -> None:
+        """Start continuous recognition (blocking: call through ``asyncio.to_thread``)."""
+        self.recognizer.start_continuous_recognition_async().get()
+
+    def stop(self) -> None:
+        """Stop recognition and close the audio stream (best effort, idempotent; blocking)."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.recognizer.stop_continuous_recognition_async().get()
+        except Exception as exc:  # noqa: BLE001 - shutdown must not raise
+            logger.warning("speech.stop_failed", error_type=type(exc).__name__)
+        try:
+            self._push_stream.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("speech.stream_close_failed", error_type=type(exc).__name__)
+
+
+class SpeechTranscriptionAgent:
+    """Keyless real-time/file speech-to-text tuned for financial advisory conversations."""
+
     def __init__(
         self,
-        settings,
+        settings: Any,
+        credential: Any = None,
+        *,
         name: str = "speech_transcription",
-        description: str = "Real-time speech transcription optimized for financial conversations"
-    ):
-        """Initialize the speech transcription agent."""
-        super().__init__(name=name, description=description)
-        
+        description: str = "Real-time speech transcription optimized for financial conversations",
+    ) -> None:
+        self.name = name
+        self.description = description
         self.app_settings = settings
-        
-        # Azure Speech configuration
-        self.speech_config = SpeechConfig(
-            subscription=settings.AZURE_SPEECH_KEY,
-            region=settings.AZURE_SPEECH_REGION
+        self._financial_phrases = list(FINANCIAL_PHRASES)
+        self.speech_config = self._build_speech_config(settings, credential)
+        if getattr(settings, "enable_speaker_diarization", False):
+            logger.warning("speech.diarization_not_implemented", detail="speaker labels are a keyword heuristic")
+        logger.info(
+            "speech.initialized",
+            language=getattr(settings, "azure_speech_language", None),
+            auth="entra_token_credential",
         )
-        
-        # Set language
-        self.speech_config.speech_recognition_language = settings.azure_speech_language
-        
-        # Enable word-level timestamps
-        self.speech_config.request_word_level_timestamps()
-        
-        # Set output format to detailed (includes confidence scores)
-        self.speech_config.output_format = OutputFormat.Detailed
-        
-        # Enable profanity filtering
-        self.speech_config.set_profanity(ProfanityOption.Masked)
-        
-        # Financial terminology hints (improves recognition)
-        self._financial_phrases = [
-            "401k", "IRA", "Roth IRA", "mutual fund", "ETF", "index fund",
-            "stock portfolio", "bond allocation", "asset allocation",
-            "risk tolerance", "market volatility", "diversification",
-            "retirement planning", "estate planning", "tax planning",
-            "capital gains", "dividend yield", "expense ratio",
-            "rebalancing", "dollar cost averaging", "fiduciary",
-            "annuity", "beneficiary", "securities", "SEC", "FINRA"
-        ]
-        
-        # Add phrase list for better recognition
-        if hasattr(self.speech_config, 'set_service_property'):
-            phrase_list = {"phrases": self._financial_phrases}
-            self.speech_config.set_service_property(
-                name="speech.context-phraseList",
-                value=json.dumps(phrase_list),
-                channel=ServicePropertyChannel.UriQueryParameter
-            )
-        
-        # Data directory for storing transcripts
-        self.data_dir = Path(settings.data_directory)
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        
-        logger.info(f"Initialized {self.name}", language=settings.azure_speech_language)
-    
+
+    # ------------------------------------------------------------------------------------------ configuration
+    @staticmethod
+    def _build_speech_config(settings: Any, credential: Any) -> Any:
+        endpoint = getattr(settings, "speech_endpoint", None)
+        if not endpoint:
+            raise SpeechNotConfigured("speech_endpoint_not_configured")
+        if credential is None:
+            raise SpeechNotConfigured("auth_unavailable")
+        try:
+            require_keyless_credential(credential, component="advisor-speech")
+        except KeylessCredentialRequired:
+            raise SpeechNotConfigured("keyless_credential_required") from None
+        if inspect.iscoroutinefunction(getattr(credential, "get_token", None)):
+            # The SDK invokes get_token on its own thread and needs a synchronous credential.
+            raise SpeechNotConfigured("sync_token_credential_required")
+
+        sdk = load_speech_sdk()
+        config = sdk.SpeechConfig(endpoint=str(endpoint), token_credential=credential)
+        config.speech_recognition_language = getattr(settings, "azure_speech_language", "en-US")
+        config.request_word_level_timestamps()
+        config.output_format = sdk.OutputFormat.Detailed  # includes confidence scores
+        config.set_profanity(sdk.ProfanityOption.Masked)
+        # COND-PRIV-01: never opt in to service-side audio/transcript logging (30-day retention).
+        config.set_property(sdk.PropertyId.SpeechServiceConnection_EnableAudioLogging, "false")
+        return config
+
+    def _apply_phrase_list(self, recognizer: Any) -> None:
+        """Bias recognition toward financial vocabulary (static phrases only)."""
+        try:
+            sdk = load_speech_sdk()
+            grammar = sdk.PhraseListGrammar.from_recognizer(recognizer)
+            for phrase in self._financial_phrases:
+                grammar.addPhrase(phrase)
+        except Exception as exc:  # noqa: BLE001 - recognition still works without hints
+            logger.warning("speech.phrase_list_failed", error_type=type(exc).__name__)
+
+    # ------------------------------------------------------------------------------------------ introspection
     @property
     def capabilities(self) -> List[str]:
-        """Agent capabilities."""
         return [
             "real_time_transcription",
-            "speaker_diarization",
+            "file_transcription",
             "financial_terminology",
             "word_timestamps",
-            "continuous_recognition"
+            "continuous_recognition",
+            "speaker_label_heuristic",
         ]
-    
-    async def run(
+
+    def get_capabilities(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "language": getattr(self.speech_config, "speech_recognition_language", None),
+            "capabilities": self.capabilities,
+            "auth": "microsoft_entra_token_credential",
+            "audio_logging": "off",
+            "speaker_labels": "keyword heuristic (advisor/client/unknown); not diarization",
+            "output": "redacted segments only (managed Azure AI Language PII)",
+        }
+
+    # ------------------------------------------------------------------------------------------ gates
+    @staticmethod
+    def require_recording_notice(recording_notice_acknowledged: bool) -> None:
+        """Fail closed unless the recording notice was acknowledged (must be exactly ``True``)."""
+        if recording_notice_acknowledged is not True:
+            raise RecordingNoticeRequired("Recording notice must be acknowledged before live audio capture starts")
+
+    # ------------------------------------------------------------------------------------------ live capture
+    def create_continuous_recognizer(self, *, recording_notice_acknowledged: bool = False) -> SpeechStream:
+        """Create a recogniser fed by a 16 kHz/16-bit/mono push stream (after the recording-notice gate)."""
+        self.require_recording_notice(recording_notice_acknowledged)
+        sdk = load_speech_sdk()
+        audio_format = sdk.audio.AudioStreamFormat(samples_per_second=16000, bits_per_sample=16, channels=1)
+        push_stream = sdk.audio.PushAudioInputStream(stream_format=audio_format)
+        recognizer = sdk.SpeechRecognizer(
+            speech_config=self.speech_config,
+            audio_config=sdk.audio.AudioConfig(stream=push_stream),
+        )
+        self._apply_phrase_list(recognizer)
+        return SpeechStream(recognizer, push_stream)
+
+    def attach_handlers(
         self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
+        stream: SpeechStream,
         *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AgentRunResponse:
-        """
-        Execute the agent - REQUIRED by MAF.
-        
-        Expected kwargs:
-        - audio_file_path: Path to audio file for batch transcription
-        - session_id: Session identifier
-        - mode: 'file' for file transcription, 'stream' for real-time
-        """
-        try:
-            # Normalize messages
-            normalized_messages = self._normalize_messages(messages)
-            
-            # Get parameters
-            audio_file_path = kwargs.get("audio_file_path")
-            session_id = kwargs.get("session_id")
-            mode = kwargs.get("mode", "file")
-            
-            if not session_id:
-                return AgentRunResponse(
-                    messages=[ChatMessage(
-                        role=Role.ASSISTANT,
-                        contents=[TextContent(text="Error: session_id is required")]
-                    )]
-                )
-            
-            if mode == "file" and not audio_file_path:
-                return AgentRunResponse(
-                    messages=[ChatMessage(
-                        role=Role.ASSISTANT,
-                        contents=[TextContent(text="Error: audio_file_path is required for file mode")]
-                    )]
-                )
-            
-            # Transcribe audio file
-            if mode == "file":
-                result = await self.transcribe_file(audio_file_path, session_id)
-            else:
-                # For streaming mode, return instructions
-                result = {
-                    "mode": "stream",
-                    "message": "Use WebSocket endpoint for real-time streaming transcription",
-                    "session_id": session_id
-                }
-            
-            result_text = json.dumps(result, ensure_ascii=False, default=str)
-            return AgentRunResponse(
-                messages=[ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text=result_text)]
-                )]
-            )
-            
-        except Exception as e:
-            logger.error(f"Error in speech transcription agent", error=str(e), exc_info=True)
-            return AgentRunResponse(
-                messages=[ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text=f"Error: {str(e)}")]
-                )]
-            )
-    
-    async def run_stream(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AsyncIterable[AgentRunResponseUpdate]:
-        """Stream responses - REQUIRED by MAF."""
-        result = await self.run(messages, thread=thread, **kwargs)
-        
-        for message in result.messages:
-            yield AgentRunResponseUpdate(
-                messages=[message]
-            )
-    
-    def _normalize_messages(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None
-    ) -> list[ChatMessage]:
-        """Normalize various message formats to list of ChatMessage."""
-        if messages is None:
-            return []
-        
-        if isinstance(messages, str):
-            return [ChatMessage(role=Role.USER, contents=[TextContent(text=messages)])]
-        
-        if isinstance(messages, ChatMessage):
-            return [messages]
-        
-        if isinstance(messages, list):
-            normalized = []
-            for msg in messages:
-                if isinstance(msg, str):
-                    normalized.append(ChatMessage(role=Role.USER, contents=[TextContent(text=msg)]))
-                elif isinstance(msg, ChatMessage):
-                    normalized.append(msg)
-            return normalized
-        
-        return []
-    
+        on_segment: Callable[[RawSegment], None],
+        on_error: Callable[[str], None],
+        on_stopped: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Wire SDK events to plain callbacks (they run on SDK threads and must hand off quickly)."""
+        sdk = load_speech_sdk()
+        recognizer = stream.recognizer
+
+        def _recognized(evt: Any) -> None:
+            reason = evt.result.reason
+            if reason == sdk.ResultReason.RecognizedSpeech:
+                segment = self.raw_segment_from_result(evt.result)
+                if segment is not None:
+                    logger.debug("speech.recognized", char_len=len(segment.text))
+                    on_segment(segment)
+            elif reason == sdk.ResultReason.NoMatch:
+                logger.debug("speech.nomatch")
+
+        def _canceled(evt: Any) -> None:
+            details = getattr(evt, "cancellation_details", None)
+            reason = getattr(details, "reason", None) or getattr(evt, "reason", None)
+            if reason == sdk.CancellationReason.Error:
+                code = _cancellation_code(getattr(details, "error_code", None) or getattr(evt, "error_code", None))
+                logger.error("speech.canceled", reason_code=code)  # never the service's error text
+                on_error(code)
+
+        def _stopped(_evt: Any) -> None:
+            logger.info("speech.session_stopped")
+            if on_stopped is not None:
+                on_stopped()
+
+        recognizer.recognized.connect(_recognized)
+        recognizer.canceled.connect(_canceled)
+        recognizer.session_stopped.connect(_stopped)
+        recognizer.session_started.connect(lambda _evt: logger.info("speech.session_started"))
+
+    # ------------------------------------------------------------------------------------------ file transcription
     async def transcribe_file(
         self,
         audio_file_path: str,
-        session_id: str
+        session_id: str,
+        pii: Any,
+        *,
+        timeout_seconds: float = 600.0,
     ) -> Dict[str, Any]:
+        """Transcribe a local audio file and return **redacted** segments only.
+
+        Raw text is collected in memory, redacted by ``pii`` (managed Azure AI Language PII) and discarded. A segment the
+        service refuses is quarantined (dropped + counted); if every segment is refused :class:`PiiRedactionDenied` is
+        raised. The file path is never echoed back.
         """
-        Transcribe an audio file using Azure Speech Service.
-        
-        Args:
-            audio_file_path: Path to the audio file
-            session_id: Session identifier
-            
-        Returns:
-            Dictionary containing transcription results
-        """
-        logger.info("Transcribing audio file", file_path=audio_file_path, session_id=session_id)
-        
-        try:
-            # Configure audio input
-            audio_config = AudioConfig(filename=audio_file_path)
-            
-            # Create speech recognizer
-            speech_recognizer = SpeechRecognizer(
-                speech_config=self.speech_config,
-                audio_config=audio_config
-            )
-            
-            # Storage for results
-            transcription_segments = []
-            full_transcription = []
-            
-            # Event handlers
-            def recognized_handler(evt):
-                """Handle recognized speech."""
-                if evt.result.reason == ResultReason.RecognizedSpeech:
-                    result = evt.result
-                    
-                    # Extract detailed information
-                    segment = {
-                        "text": result.text,
-                        "confidence": self._extract_confidence(result),
-                        "offset_seconds": result.offset / 10000000,  # Convert from ticks
-                        "duration_seconds": result.duration / 10000000,
-                        "timestamp": datetime.utcnow().isoformat()
-                    }
-                    
-                    transcription_segments.append(segment)
-                    full_transcription.append(result.text)
-                    
-                    logger.debug("Speech recognized", text=result.text[:50])
-            
-            def canceled_handler(evt):
-                """Handle cancellation."""
-                if evt.reason == CancellationReason.Error:
-                    logger.error("Transcription error", error=evt.error_details)
-            
-            # Connect event handlers
-            speech_recognizer.recognized.connect(recognized_handler)
-            speech_recognizer.canceled.connect(canceled_handler)
-            
-            # Start continuous recognition
-            speech_recognizer.start_continuous_recognition()
-            
-            # Wait for file to be processed (with timeout)
-            timeout_seconds = 600  # 10 minutes max
-            elapsed = 0
-            check_interval = 1
-            
-            while elapsed < timeout_seconds:
-                await asyncio.sleep(check_interval)
-                elapsed += check_interval
-                
-                # Check if we've received results recently
-                if len(transcription_segments) > 0:
-                    # Continue until no new results for 3 seconds
-                    prev_count = len(transcription_segments)
-                    await asyncio.sleep(3)
-                    if len(transcription_segments) == prev_count:
-                        # No new results, assume done
-                        break
-            
-            # Stop recognition
-            speech_recognizer.stop_continuous_recognition()
-            
-            # Compile results
-            result = {
-                "session_id": session_id,
-                "transcription_segments": transcription_segments,
-                "full_transcription": " ".join(full_transcription),
-                "segment_count": len(transcription_segments),
-                "total_duration_seconds": sum(s["duration_seconds"] for s in transcription_segments),
-                "audio_file": audio_file_path,
-                "language": self.speech_config.speech_recognition_language,
-                "processing_timestamp": datetime.utcnow().isoformat()
-            }
-            
-            # Save to data directory
-            self._save_transcription(result, session_id)
-            
-            logger.info(
-                "Transcription completed",
-                session_id=session_id,
-                segments=len(transcription_segments),
-                duration=result["total_duration_seconds"]
-            )
-            
-            return result
-            
-        except Exception as e:
-            logger.error("Transcription failed", error=str(e), exc_info=True)
-            raise
-    
-    def _extract_confidence(self, result) -> float:
-        """Extract confidence score from recognition result."""
-        try:
-            # Try to get confidence from detailed result
-            if hasattr(result, 'properties'):
-                json_result = result.properties.get(PropertyId.SpeechServiceResponse_JsonResult)
-                if json_result:
-                    data = json.loads(json_result)
-                    if 'NBest' in data and len(data['NBest']) > 0:
-                        return data['NBest'][0].get('Confidence', 0.0)
-            return 0.95  # Default high confidence if not available
-        except Exception:
-            return 0.95
-    
-    def _save_transcription(self, result: Dict[str, Any], session_id: str):
-        """Save transcription results to JSON file."""
-        try:
-            output_file = self.data_dir / f"transcription_{session_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json"
-            
-            with open(output_file, 'w', encoding='utf-8') as f:
-                json.dump(result, f, ensure_ascii=False, indent=2, default=str)
-            
-            logger.info("Transcription saved", file=str(output_file))
-            
-        except Exception as e:
-            logger.error("Failed to save transcription", error=str(e))
-    
-    # ============================================================================
-    # Real-time streaming methods (for WebSocket integration)
-    # ============================================================================
-    
-    def create_continuous_recognizer(self, audio_stream) -> SpeechRecognizer:
-        """
-        Create a speech recognizer for continuous recognition from an audio stream.
-        
-        Args:
-            audio_stream: Azure audio stream object
-            
-        Returns:
-            Configured SpeechRecognizer instance
-        """
-        # Create audio configuration from stream
-        audio_format = audio.AudioStreamFormat(samples_per_second=16000, bits_per_sample=16, channels=1)
-        audio_stream_config = audio.PushAudioInputStream(audio_format)
-        audio_config = AudioConfig(stream=audio_stream_config)
-        
-        # Create recognizer
-        recognizer = SpeechRecognizer(
+        if not isinstance(audio_file_path, str) or not os.path.isfile(audio_file_path):
+            raise SpeechServiceError("audio_file_not_found")
+        sdk = load_speech_sdk()
+
+        raw_segments: List[RawSegment] = []
+        errors: List[str] = []
+        finished = threading.Event()
+
+        recognizer = sdk.SpeechRecognizer(
             speech_config=self.speech_config,
-            audio_config=audio_config
+            audio_config=sdk.audio.AudioConfig(filename=audio_file_path),
         )
-        
-        # Enable speaker diarization if configured
-        if self.app_settings.enable_speaker_diarization:
-            self._enable_speaker_diarization(recognizer)
-        
-        return recognizer
-    
-    def _enable_speaker_diarization(self, recognizer: SpeechRecognizer):
-        """Enable speaker diarization on the recognizer."""
+        self._apply_phrase_list(recognizer)
+        stream = SpeechStream(recognizer, _NullPushStream())
+
+        def _on_segment(segment: RawSegment) -> None:
+            raw_segments.append(segment)
+
+        def _on_error(code: str) -> None:
+            errors.append(code)
+            finished.set()
+
+        self.attach_handlers(stream, on_segment=_on_segment, on_error=_on_error, on_stopped=finished.set)
+        # CancellationReason.EndOfStream (normal end of a file) also ends the session -> session_stopped fires.
         try:
-            # Set conversation transcription mode
-            recognizer.properties.set_property(
-                PropertyId.SpeechServiceConnection_RecoLanguage,
-                self.speech_config.speech_recognition_language
-            )
-            
-            # Enable diarization
-            recognizer.properties.set_property(
-                PropertyId.SpeechServiceConnection_EnableAudioLogging,
-                "true"
-            )
-            
-            logger.info("Speaker diarization enabled")
-            
-        except Exception as e:
-            logger.warning("Failed to enable speaker diarization", error=str(e))
-    
-    async def process_audio_chunk(
-        self,
-        audio_data: bytes,
-        recognizer: SpeechRecognizer
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Process an audio chunk for real-time transcription.
-        
-        Args:
-            audio_data: Raw audio bytes
-            recognizer: Speech recognizer instance
-            
-        Returns:
-            Transcription result if speech was recognized
-        """
+            await asyncio.to_thread(stream.start)
+            completed = await asyncio.to_thread(finished.wait, timeout_seconds)
+        finally:
+            await asyncio.to_thread(stream.stop)
+        if errors:
+            raise SpeechServiceError(errors[0])
+        if not completed:
+            raise SpeechServiceError("speech_timeout")
+
+        total_segments = len(raw_segments)
+        redacted: List[RedactedSegment] = []
+        quarantined = 0
+        last_reason: Optional[str] = None
+        for index, raw in enumerate(raw_segments):
+            payload = raw.for_redaction()
+            payload["segment_id"] = f"seg-{index}"
+            try:
+                redacted.extend(await pii.redact_segments([payload]))
+            except PiiRedactionDenied as exc:
+                quarantined += 1
+                last_reason = exc.reason
+        raw_segments.clear()  # raw text is not retained
+        if total_segments and not redacted:
+            raise PiiRedactionDenied(last_reason or "service_error")
+        if not total_segments:
+            logger.info("speech.file_no_speech", session_id=session_id)
+
+        segments = [self._legacy_segment(segment) for segment in redacted]
+        entity_totals: Dict[str, int] = {}
+        for segment in redacted:
+            for key, value in segment.text.counts.items():
+                entity_totals[key] = entity_totals.get(key, 0) + value
+        logger.info(
+            "speech.file_transcribed",
+            session_id=session_id,
+            segments=len(redacted),
+            quarantined=quarantined,
+        )
+        return {
+            "session_id": session_id,
+            "transcription_segments": segments,
+            "full_transcription": " ".join(segment.text.text for segment in redacted if segment.text.text),
+            "segment_count": len(redacted),
+            "quarantined_segments": quarantined,
+            "transcript_complete": quarantined == 0,
+            "total_duration_seconds": sum(item["duration_seconds"] for item in segments),
+            "language": getattr(self.speech_config, "speech_recognition_language", None),
+            "redaction": {
+                "source": redacted[0].text.source if redacted else None,
+                "entities": entity_totals,
+            },
+            "processing_timestamp": utc_now_iso(),
+        }
+
+    @staticmethod
+    def _legacy_segment(segment: RedactedSegment) -> Dict[str, Any]:
+        """Redacted segment in the former ``transcription_segments`` shape (plus redaction metadata)."""
+        start = segment.start_time or 0.0
+        end = segment.end_time if segment.end_time is not None else start
+        public = segment.to_public_dict()
+        return {
+            "text": public["text"],
+            "confidence": public["confidence"],
+            "offset_seconds": start,
+            "duration_seconds": max(0.0, end - start),
+            "timestamp": public["timestamp"],
+            "speaker": public["speaker"],
+            "segment_id": public["segment_id"],
+            "redaction": public["redaction"],
+        }
+
+    # ------------------------------------------------------------------------------------------ helpers
+    def raw_segment_from_result(self, result: Any) -> Optional[RawSegment]:
+        """Build a :class:`RawSegment` from a recognised result (``None`` when there is no speech text)."""
+        text = (getattr(result, "text", "") or "").strip()
+        if not text:
+            return None
+        offset = float(getattr(result, "offset", 0) or 0) / _TICKS_PER_SECOND
+        duration = float(getattr(result, "duration", 0) or 0) / _TICKS_PER_SECOND
+        return RawSegment(
+            text=text,
+            confidence=self.extract_confidence(result),
+            start_time=offset,
+            end_time=offset + duration,
+            speaker=self.identify_speaker(text),
+            timestamp=utc_now_iso(),
+        )
+
+    @staticmethod
+    def extract_confidence(result: Any) -> Optional[float]:
+        """NBest[0].Confidence from the detailed result, or ``None`` when the service did not supply one (no default)."""
         try:
-            # Push audio data to stream
-            audio_stream = recognizer.audio_config
-            if hasattr(audio_stream, 'push_stream'):
-                audio_stream.push_stream.write(audio_data)
-            
-            # Recognition happens asynchronously via event handlers
-            # Results are collected in the event handlers
-            
+            sdk = load_speech_sdk()
+            properties = getattr(result, "properties", None)
+            payload = properties.get(sdk.PropertyId.SpeechServiceResponse_JsonResult) if properties is not None else None
+            if not payload:
+                return None
+            nbest = json.loads(payload).get("NBest") or []
+            value = nbest[0].get("Confidence") if nbest else None
+            number = float(value) if value is not None else None
+            return number if number is not None and 0.0 <= number <= 1.0 else None
+        except Exception:  # noqa: BLE001 - confidence is optional metadata
             return None
-            
-        except Exception as e:
-            logger.error("Failed to process audio chunk", error=str(e))
-            return None
-    
+
     def identify_speaker(self, text: str, context: Optional[str] = None) -> str:
-        """
-        Identify speaker based on content and context.
-        Simple heuristic-based approach.
-        
-        Args:
-            text: Transcribed text
-            context: Additional context
-            
-        Returns:
-            "advisor" or "client" or "unknown"
-        """
-        # Advisor indicators (questions, professional language)
-        advisor_indicators = [
-            "let me explain", "I recommend", "based on your", "we can",
-            "our recommendation", "the market", "your portfolio",
-            "risk tolerance", "investment objective", "financial goals"
-        ]
-        
-        # Client indicators (personal references, questions about self)
-        client_indicators = [
-            "I want", "I'm concerned", "my retirement", "my savings",
-            "I think", "I feel", "can you", "what about",
-            "I don't understand", "my account", "my 401k"
-        ]
-        
-        text_lower = text.lower()
-        
-        advisor_score = sum(1 for indicator in advisor_indicators if indicator in text_lower)
-        client_score = sum(1 for indicator in client_indicators if indicator in text_lower)
-        
-        if advisor_score > client_score:
-            return "advisor"
-        elif client_score > advisor_score:
-            return "client"
-        else:
-            return "unknown"
+        """Keyword heuristic ("advisor"/"client"/"unknown"). It is *not* diarization and is labelled as such."""
+        lowered = (text or "").lower()
+        advisor = sum(1 for marker in _ADVISOR_INDICATORS if marker in lowered)
+        client = sum(1 for marker in _CLIENT_INDICATORS if marker in lowered)
+        if advisor > client:
+            return safe_speaker_label("advisor")
+        if client > advisor:
+            return safe_speaker_label("client")
+        return safe_speaker_label("unknown")
+
+
+class _NullPushStream:
+    """Placeholder for file input (there is no push stream to close)."""
+
+    def write(self, _pcm: bytes) -> None:  # pragma: no cover - never written
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+__all__ = [
+    "FINANCIAL_PHRASES",
+    "RawSegment",
+    "RecordingNoticeRequired",
+    "SpeechNotConfigured",
+    "SpeechServiceError",
+    "SpeechStream",
+    "SpeechTranscriptionAgent",
+    "load_speech_sdk",
+]

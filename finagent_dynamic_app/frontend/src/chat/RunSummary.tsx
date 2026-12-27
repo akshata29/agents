@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
-import { marked } from 'marked';
 import type { AgentMessage, Plan } from '../lib/api';
+import { renderSafeMarkdown } from '../lib/markdown';
+import { committedReplyFallback } from './summaryOutput';
 
 interface RunSummaryProps {
   plan: Plan;
@@ -21,10 +22,6 @@ function formatStatus(status: Plan['steps'][number]['status']) {
     default:
       return { label: 'Pending', className: 'bg-slate-500/15 text-slate-200 border-slate-400/40' };
   }
-}
-
-function renderMarkdown(content: string) {
-  return { __html: marked.parse(content) as string };
 }
 
 export function RunSummary({ plan, messages }: RunSummaryProps) {
@@ -60,7 +57,7 @@ export function RunSummary({ plan, messages }: RunSummaryProps) {
           </span>
         </div>
         {plan.summary && (
-          <article className="prose prose-invert max-w-none text-xs leading-relaxed" dangerouslySetInnerHTML={renderMarkdown(plan.summary)} />
+          <article className="prose prose-invert max-w-none text-xs leading-relaxed" dangerouslySetInnerHTML={renderSafeMarkdown(plan.summary)} />
         )}
       </section>
 
@@ -70,6 +67,7 @@ export function RunSummary({ plan, messages }: RunSummaryProps) {
           {orderedSteps.map((step, index) => {
             const statusMeta = formatStatus(step.status);
             const stepMessages = groupedByStep.get(step.id) ?? [];
+            const committedReply = committedReplyFallback(step, stepMessages);
             return (
               <article key={step.id} className="rounded-xl border border-slate-800 bg-slate-950 p-4">
                 <header className="mb-3 flex items-start justify-between gap-3">
@@ -90,10 +88,13 @@ export function RunSummary({ plan, messages }: RunSummaryProps) {
                         <p className="mb-1 text-[11px] uppercase tracking-wide text-slate-500">
                           {message.message_type.replace('_', ' ')} · {new Date(message.timestamp).toLocaleTimeString()}
                         </p>
-                        <div className="prose prose-invert max-w-none text-xs leading-relaxed" dangerouslySetInnerHTML={renderMarkdown(message.content)} />
+                        <div className="prose prose-invert max-w-none text-xs leading-relaxed" dangerouslySetInnerHTML={renderSafeMarkdown(message.content)} />
                       </div>
                     ))}
                   </div>
+                )}
+                {committedReply && (
+                  <div className="prose prose-invert mt-2 max-w-none rounded-lg border border-slate-800/70 bg-slate-900/80 p-3 text-xs leading-relaxed" dangerouslySetInnerHTML={renderSafeMarkdown(committedReply)} />
                 )}
               </article>
             );
@@ -110,7 +111,7 @@ export function RunSummary({ plan, messages }: RunSummaryProps) {
                 <p className="mb-1 text-[11px] uppercase tracking-wide text-slate-500">
                   {message.message_type.replace('_', ' ')} · {new Date(message.timestamp).toLocaleTimeString()}
                 </p>
-                <div className="prose prose-invert max-w-none text-xs leading-relaxed" dangerouslySetInnerHTML={renderMarkdown(message.content)} />
+                <div className="prose prose-invert max-w-none text-xs leading-relaxed" dangerouslySetInnerHTML={renderSafeMarkdown(message.content)} />
               </article>
             ))}
           </div>

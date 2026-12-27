@@ -1,0 +1,1332 @@
+{
+  "generated_utc": "2026-12-16T21:03:45+00:00",
+  "mode": "maf128",
+  "profile": "extras-probe",
+  "python": "3.11.9",
+  "platform": "Windows-10-10.0.26300-SP0",
+  "venv": "E:\\Github\\Repos\\copilot-worktrees\\agent_foundation\\akshata29-automatic-parakeet\\.venv-maf128-extras",
+  "distributions": {
+    "agent-framework": "not_installed",
+    "agent-framework-core": "1.27.0",
+    "agent-framework-foundry": "2.0.0",
+    "agent-framework-orchestrations": "1.4.2",
+    "agent-framework-openai": "1.18.2",
+    "agent-framework-azure-ai": "not_installed",
+    "agent-framework-a2a": "not_installed",
+    "agent-framework-declarative": "2.0.0",
+    "agent-framework-purview": "not_installed",
+    "agent-framework-azure-ai-search": "not_installed",
+    "agent-framework-foundry-hosting": "not_installed",
+    "azure-ai-projects": "2.12.0",
+    "azure-ai-agents": "not_installed",
+    "azure-ai-inference": "not_installed",
+    "azure-ai-evaluation": "1.18.12",
+    "azure-search-documents": "12.1.0",
+    "azure-identity": "1.27.1",
+    "azure-core": "1.41.0",
+    "azure-cosmos": "4.17.1",
+    "azure-monitor-opentelemetry": "1.8.13",
+    "azure-monitor-opentelemetry-exporter": "1.0.0b61",
+    "azure-core-tracing-opentelemetry": "1.0.0b13",
+    "openai": "3.66.0",
+    "mcp": "2.3.0",
+    "pydantic": "2.14.4",
+    "httpx": "0.28.1",
+    "opentelemetry-api": "1.45.3",
+    "opentelemetry-sdk": "1.45.3",
+    "structlog": "25.5.0",
+    "a2a-sdk": "not_installed",
+    "microsoft-agents-hosting-core": "1.10.0",
+    "microsoft-agents-hosting-aiohttp": "1.10.0",
+    "microsoft-agents-authentication-msal": "1.10.0",
+    "microsoft-agents-activity": "1.10.0",
+    "azure-cognitiveservices-speech": "not_installed",
+    "pyrit": "not_installed"
+  },
+  "required": {
+    "agent_framework:Agent": {
+      "spec": "agent_framework:Agent",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._agents",
+      "signature": "(client: 'SupportsChatGetResponse[OptionsCoT]', instructions: 'str | None' = None, *, id: 'str | None' = None, name: 'str | None' = None, description: 'str | None' = None, tools: 'ToolTypes | Callable[..., Any] | Sequence[ToolTypes | Callable[..., Any]] | None' = None, default_options: 'OptionsCoT | None' = None, context_providers: 'Sequence[ContextProvider] | None' = None, middleware: 'Sequence[MiddlewareTypes] | None' = None, require_per_service_call_history_persistence: 'bool' = False, compaction_strategy: 'CompactionStrategy | None' = None, tokenizer: 'TokenizerProtocol | None' = None, additional_properties: 'MutableMapping[str, Any] | None' = None) -> 'None'",
+      "doc_first_line": "A Chat Client Agent with middleware, telemetry, and full layer support."
+    },
+    "agent_framework:AgentSession": {
+      "spec": "agent_framework:AgentSession",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._sessions",
+      "signature": "(*, session_id: 'str | None' = None, service_session_id: 'str | ServiceSessionId | None' = None)",
+      "doc_first_line": "A conversation session with an agent."
+    },
+    "agent_framework:Message": {
+      "spec": "agent_framework:Message",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(role: 'RoleLiteral | str', contents: 'Sequence[Content | str | Mapping[str, Any]] | None' = None, *, author_name: 'str | None' = None, message_id: 'str | None' = None, additional_properties: 'MutableMapping[str, Any] | None' = None, raw_representation: 'Any | None' = None) -> 'None'",
+      "doc_first_line": "Represents a chat message."
+    },
+    "agent_framework:WorkflowBuilder": {
+      "spec": "agent_framework:WorkflowBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._workflow_builder",
+      "signature": "(max_iterations: 'int' = 100, name: 'str | None' = None, description: 'str | None' = None, *, start_executor: 'Executor | SupportsAgentRun', checkpoint_storage: 'CheckpointStorage | None' = None, output_from: \"list[Executor | SupportsAgentRun] | Literal['all'] | None\" = <object object at 0x0000015970B45380>, intermediate_output_from: '_IntermediateOutputSelection' = <object object at 0x0000015970B45380>, output_executors: 'list[Executor | SupportsAgentRun] | None' = <object object at 0x0000015970B45380>)",
+      "doc_first_line": "A builder class for constructing workflows."
+    },
+    "agent_framework:WorkflowEvent": {
+      "spec": "agent_framework:WorkflowEvent",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._events",
+      "signature": "(type: 'WorkflowEventType', data: 'DataT | None' = None, *, origin: 'WorkflowEventSource | None' = None, state: 'WorkflowRunState | None' = None, details: 'WorkflowErrorDetails | None' = None, executor_id: 'str | None' = None, request_id: 'str | None' = None, source_executor_id: 'str | None' = None, request_type: 'builtins.type[Any] | None' = None, response_type: 'builtins.type[Any] | None' = None, iteration: 'int | None' = None) -> 'None'",
+      "doc_first_line": "Unified event for all workflow emissions."
+    },
+    "agent_framework:tool": {
+      "spec": "agent_framework:tool",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework._tools",
+      "signature": "(func: 'Callable[..., Any] | None' = None, *, name: 'str | None' = None, description: 'str | None' = None, schema: 'type[BaseModel] | Mapping[str, Any] | None' = None, approval_mode: 'ApprovalMode | None' = None, kind: 'str | None' = None, max_invocations: 'int | None' = None, max_invocation_exceptions: 'int | None' = None, additional_properties: 'dict[str, Any] | None' = None, result_parser: 'Callable[[Any], str | list[Content]] | _SkipParsingSentinel | None' = None) -> 'FunctionTool | Callable[[Callable[..., Any]], FunctionTool]'",
+      "doc_first_line": "Decorate a function to turn it into a FunctionTool that can be passed to models and executed automatically."
+    },
+    "agent_framework:MCPStreamableHTTPTool": {
+      "spec": "agent_framework:MCPStreamableHTTPTool",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._mcp",
+      "signature": "(name: 'str', url: 'str | None' = None, *, tool_name_prefix: 'str | None' = None, load_tools: 'bool' = True, parse_tool_results: 'Callable[[types.CallToolResult], str | list[Content]] | None' = None, load_prompts: 'bool' = True, parse_prompt_results: 'Callable[[types.GetPromptResult], str] | None' = None, request_timeout: 'int | None' = 30, mcp_client: 'Client | None' = None, session: 'ClientSession | None' = None, description: 'str | None' = None, approval_mode: \"Literal['always_require', 'never_require'] | MCPSpecificApproval | Callable[[types.Tool | types.Prompt], Literal['always_require', 'never_require']] | None\" = None, allowed_tools: 'Collection[str] | None' = None, use_progressive_disclosure: 'bool' = False, always_load: 'Collection[str] | None' = None, terminate_on_close: 'bool | None' = None, client: 'SupportsChatGetResponse | None' = None, sampling_approval_callback: 'SamplingApprovalCallback | None' = None, sampling_max_tokens: 'int | None' = 4096, sampling_max_requests: 'int | None' = 25, additional_properties: 'dict[str, Any] | None' = None, http_client: 'httpx2.AsyncClient | None' = None, static_headers: 'Mapping[str, str] | None' = None, header_provider: 'Callable[[dict[str, Any]], dict[str, str]] | None' = None, additional_tool_argument_names: 'Sequence[str] | Mapping[str, Sequence[str]] | None' = None, task_options: 'Any' = None, max_discovery_pages: 'int | None' = 100, max_discovery_items: 'int | None' = 1000, max_host_payload_size_bytes: 'int | None' = 1048576, tool_result_content: 'MCPToolResultContentMode' = 'structured_first', **kwargs: 'Any') -> 'None'",
+      "doc_first_line": "MCP tool for connecting to HTTP-based MCP servers."
+    },
+    "agent_framework.foundry": {
+      "spec": "agent_framework.foundry",
+      "status": "present",
+      "kind": "module",
+      "file": "E:\\Github\\Repos\\copilot-worktrees\\agent_foundation\\akshata29-automatic-parakeet\\.venv-maf128-extras\\Lib\\site-packages\\agent_framework\\foundry\\__init__.py"
+    },
+    "agent_framework.orchestrations": {
+      "spec": "agent_framework.orchestrations",
+      "status": "present",
+      "kind": "module",
+      "file": "E:\\Github\\Repos\\copilot-worktrees\\agent_foundation\\akshata29-automatic-parakeet\\.venv-maf128-extras\\Lib\\site-packages\\agent_framework\\orchestrations\\__init__.py"
+    },
+    "agent_framework.observability": {
+      "spec": "agent_framework.observability",
+      "status": "present",
+      "kind": "module",
+      "file": "E:\\Github\\Repos\\copilot-worktrees\\agent_foundation\\akshata29-automatic-parakeet\\.venv-maf128-extras\\Lib\\site-packages\\agent_framework\\observability.py"
+    }
+  },
+  "open": {
+    "agent_framework.foundry:FoundryChatClient": {
+      "spec": "agent_framework.foundry:FoundryChatClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_foundry._chat_client",
+      "signature": "(*, project_endpoint: 'str | None' = None, project_client: 'AIProjectClient | None' = None, model: 'str | None' = None, credential: 'AzureCredentialTypes | AzureTokenProvider | None' = None, allow_preview: 'bool | None' = None, default_headers: 'Mapping[str, str] | None' = None, env_file_path: 'str | None' = None, env_file_encoding: 'str | None' = None, instruction_role: 'str | None' = None, compaction_strategy: 'CompactionStrategy | None' = None, tokenizer: 'TokenizerProtocol | None' = None, additional_properties: 'dict[str, Any] | None' = None, middleware: 'Sequence[ChatAndFunctionMiddlewareTypes] | None' = None, function_invocation_configuration: 'FunctionInvocationConfiguration | None' = None, timeout: 'float | None' = None) -> 'None'",
+      "doc_first_line": "Microsoft Foundry chat client using the OpenAI Responses API."
+    },
+    "agent_framework.foundry:FoundryAgent": {
+      "spec": "agent_framework.foundry:FoundryAgent",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_foundry._agent",
+      "signature": "(*, project_endpoint: 'str | None' = None, agent_name: 'str | None' = None, agent_version: 'str | None' = None, credential: 'AzureCredentialTypes | None' = None, project_client: 'AIProjectClient | None' = None, allow_preview: 'bool | None' = None, default_headers: 'Mapping[str, str] | None' = None, tools: 'FunctionTool | Callable[..., Any] | Sequence[FunctionTool | Callable[..., Any]] | None' = None, context_providers: 'Sequence[ContextProvider] | None' = None, middleware: 'Sequence[MiddlewareTypes] | None' = None, client_type: 'type[RawFoundryAgentChatClient] | None' = None, env_file_path: 'str | None' = None, env_file_encoding: 'str | None' = None, id: 'str | None' = None, name: 'str | None' = None, description: 'str | None' = None, instructions: 'str | None' = None, default_options: 'FoundryAgentOptionsT | Mapping[str, Any] | None' = None, require_per_service_call_history_persistence: 'bool' = False, function_invocation_configuration: 'FunctionInvocationConfiguration | None' = None, compaction_strategy: 'CompactionStrategy | None' = None, tokenizer: 'TokenizerProtocol | None' = None, additional_properties: 'Mapping[str, Any] | None' = None, timeout: 'float | None' = None) -> 'None'",
+      "doc_first_line": "Microsoft Foundry Agent with full middleware and telemetry support."
+    },
+    "agent_framework.foundry:FoundryToolbox": {
+      "spec": "agent_framework.foundry:FoundryToolbox",
+      "status": "import_error",
+      "error": "ModuleNotFoundError: The package agent-framework-foundry-hosting is required to use `FoundryToolbox`. Please use `pip install agent-framework-foundry-hosting`, or update your requirements.txt or pyproject.toml file."
+    },
+    "agent_framework.foundry:FoundryCheckpointStore": {
+      "spec": "agent_framework.foundry:FoundryCheckpointStore",
+      "status": "import_error",
+      "error": "ModuleNotFoundError: The package agent-framework-foundry-hosting is required to use `FoundryCheckpointStore`. Please use `pip install agent-framework-foundry-hosting`, or update your requirements.txt or pyproject.toml file."
+    },
+    "agent_framework.foundry:FoundryAgentSessionStore": {
+      "spec": "agent_framework.foundry:FoundryAgentSessionStore",
+      "status": "import_error",
+      "error": "ModuleNotFoundError: The package agent-framework-foundry-hosting is required to use `FoundryAgentSessionStore`. Please use `pip install agent-framework-foundry-hosting`, or update your requirements.txt or pyproject.toml file."
+    },
+    "agent_framework.foundry:FoundryFunctionApprovalStore": {
+      "spec": "agent_framework.foundry:FoundryFunctionApprovalStore",
+      "status": "import_error",
+      "error": "ModuleNotFoundError: The package agent-framework-foundry-hosting is required to use `FoundryFunctionApprovalStore`. Please use `pip install agent-framework-foundry-hosting`, or update your requirements.txt or pyproject.toml file."
+    },
+    "agent_framework.foundry:FoundryMemoryProvider": {
+      "spec": "agent_framework.foundry:FoundryMemoryProvider",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_foundry._memory_provider",
+      "signature": "(source_id: 'str' = 'foundry_memory', *, project_client: 'AIProjectClient | None' = None, project_endpoint: 'str | None' = None, credential: 'AzureCredentialTypes | None' = None, allow_preview: 'bool | None' = None, memory_store_name: 'str', scope: 'str | None' = None, context_prompt: 'str | None' = None, update_delay: 'int' = 300, env_file_path: 'str | None' = None, env_file_encoding: 'str | None' = None) -> 'None'",
+      "doc_first_line": "Foundry Memory context provider using the new ContextProvider hooks pattern."
+    },
+    "agent_framework.foundry:FoundryEvals": {
+      "spec": "agent_framework.foundry:FoundryEvals",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_foundry._foundry_evals",
+      "signature": "(*, client: 'FoundryChatClient | None' = None, project_client: 'AIProjectClient | None' = None, model: 'str | None' = None, evaluators: 'Sequence[str | GeneratedEvaluatorRef] | None' = None, conversation_split: 'ConversationSplitter' = <ConversationSplit.LAST_TURN: 'last_turn'>, poll_interval: 'float' = 5.0, timeout: 'float' = 180.0)",
+      "doc_first_line": "Evaluation provider backed by Microsoft Foundry."
+    },
+    "agent_framework.foundry:evaluate_foundry_target": {
+      "spec": "agent_framework.foundry:evaluate_foundry_target",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework_foundry._foundry_evals",
+      "signature": "(*, target: 'dict[str, Any]', test_queries: 'Sequence[str]', evaluators: 'Sequence[str] | None' = None, client: 'FoundryChatClient | None' = None, project_client: 'AIProjectClient | None' = None, model: 'str', eval_name: 'str' = 'Agent Framework Target Eval', poll_interval: 'float' = 5.0, timeout: 'float' = 180.0) -> 'EvalResults'",
+      "doc_first_line": "Evaluate a Foundry-registered agent or model deployment."
+    },
+    "agent_framework.foundry:evaluate_traces": {
+      "spec": "agent_framework.foundry:evaluate_traces",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework_foundry._foundry_evals",
+      "signature": "(*, evaluators: 'Sequence[str] | None' = None, client: 'FoundryChatClient | None' = None, project_client: 'AIProjectClient | None' = None, model: 'str', response_ids: 'Sequence[str] | None' = None, trace_ids: 'Sequence[str] | None' = None, agent_id: 'str | None' = None, lookback_hours: 'int' = 24, eval_name: 'str' = 'Agent Framework Trace Eval', poll_interval: 'float' = 5.0, timeout: 'float' = 180.0) -> 'EvalResults'",
+      "doc_first_line": "Evaluate agent behavior from OTel traces or response IDs."
+    },
+    "agent_framework.foundry:ResponsesHostServer": {
+      "spec": "agent_framework.foundry:ResponsesHostServer",
+      "status": "import_error",
+      "error": "ModuleNotFoundError: The package agent-framework-foundry-hosting is required to use `ResponsesHostServer`. Please use `pip install agent-framework-foundry-hosting`, or update your requirements.txt or pyproject.toml file."
+    },
+    "agent_framework.foundry:InvocationsHostServer": {
+      "spec": "agent_framework.foundry:InvocationsHostServer",
+      "status": "import_error",
+      "error": "ModuleNotFoundError: The package agent-framework-foundry-hosting is required to use `InvocationsHostServer`. Please use `pip install agent-framework-foundry-hosting`, or update your requirements.txt or pyproject.toml file."
+    },
+    "agent_framework.foundry_hosting_responses:ResponsesHostServer": {
+      "spec": "agent_framework.foundry_hosting_responses:ResponsesHostServer",
+      "status": "not_installed",
+      "error": "ModuleNotFoundError: No module named 'agent_framework.foundry_hosting_responses'"
+    },
+    "agent_framework_foundry_hosting:ResponsesHostServer": {
+      "spec": "agent_framework_foundry_hosting:ResponsesHostServer",
+      "status": "not_installed",
+      "error": "ModuleNotFoundError: No module named 'agent_framework_foundry_hosting'"
+    },
+    "agent_framework.foundry_hosting:ResponsesHostServer": {
+      "spec": "agent_framework.foundry_hosting:ResponsesHostServer",
+      "status": "not_installed",
+      "error": "ModuleNotFoundError: No module named 'agent_framework.foundry_hosting'"
+    },
+    "agent_framework:AgentMiddleware": {
+      "spec": "agent_framework:AgentMiddleware",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(/, *args, **kwargs)",
+      "doc_first_line": "Abstract base class for agent middleware that can intercept agent invocations."
+    },
+    "agent_framework:AgentContext": {
+      "spec": "agent_framework:AgentContext",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(*, agent: 'SupportsAgentRun', messages: 'list[Message]', session: 'AgentSession | None' = None, tools: 'ToolTypes | Callable[..., Any] | Sequence[ToolTypes | Callable[..., Any]] | None' = None, options: 'Mapping[str, Any] | None' = None, stream: 'bool' = False, compaction_strategy: 'CompactionStrategy | None' = None, tokenizer: 'TokenizerProtocol | None' = None, metadata: 'Mapping[str, Any] | None' = None, result: 'AgentResponse | ResponseStream[AgentResponseUpdate, AgentResponse] | None' = None, kwargs: 'Mapping[str, Any] | None' = None, client_kwargs: 'Mapping[str, Any] | None' = None, function_invocation_kwargs: 'Mapping[str, Any] | None' = None, stream_transform_hooks: 'Sequence[Callable[[AgentResponseUpdate], AgentResponseUpdate | Awaitable[AgentResponseUpdate]]] | None' = None, stream_result_hooks: 'Sequence[Callable[[AgentResponse[Any]], AgentResponse[Any] | Awaitable[AgentResponse[Any] | None] | None]] | None' = None, stream_cleanup_hooks: 'Sequence[Callable[[], Awaitable[None] | None]] | None' = None) -> 'None'",
+      "doc_first_line": "Context object for agent middleware invocations."
+    },
+    "agent_framework:FunctionInvocationContext": {
+      "spec": "agent_framework:FunctionInvocationContext",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(function: 'FunctionTool', arguments: 'BaseModel | Mapping[str, Any]', session: 'AgentSession | None' = None, metadata: 'Mapping[str, Any] | None' = None, result: 'Any' = None, kwargs: 'Mapping[str, Any] | None' = None, tools: 'list[ToolTypes] | None' = None, parent_service_session_state_keys: 'Collection[str] | None' = None) -> 'None'",
+      "doc_first_line": "Context object for function middleware invocations."
+    },
+    "agent_framework:ChatContext": {
+      "spec": "agent_framework:ChatContext",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(client: 'SupportsChatGetResponse', messages: 'Sequence[Message]', options: 'Mapping[str, Any] | None', stream: 'bool' = False, session: 'AgentSession | None' = None, metadata: 'Mapping[str, Any] | None' = None, result: 'ChatResponse | ResponseStream[ChatResponseUpdate, ChatResponse] | None' = None, kwargs: 'Mapping[str, Any] | None' = None, function_invocation_kwargs: 'Mapping[str, Any] | None' = None, stream_transform_hooks: 'Sequence[Callable[[ChatResponseUpdate], ChatResponseUpdate | Awaitable[ChatResponseUpdate]]] | None' = None, stream_result_hooks: 'Sequence[Callable[[ChatResponse[Any]], ChatResponse[Any] | Awaitable[ChatResponse[Any] | None] | None]] | None' = None, stream_cleanup_hooks: 'Sequence[Callable[[], Awaitable[None] | None]] | None' = None) -> 'None'",
+      "doc_first_line": "Context object for chat middleware invocations."
+    },
+    "agent_framework:FunctionMiddleware": {
+      "spec": "agent_framework:FunctionMiddleware",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(/, *args, **kwargs)",
+      "doc_first_line": "Abstract base class for function middleware that can intercept function invocations."
+    },
+    "agent_framework:ChatMiddleware": {
+      "spec": "agent_framework:ChatMiddleware",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(/, *args, **kwargs)",
+      "doc_first_line": "Abstract base class for chat middleware that can intercept chat client requests."
+    },
+    "agent_framework:AgentRunContext": {
+      "spec": "agent_framework:AgentRunContext",
+      "status": "missing",
+      "error": "module 'agent_framework' has no attribute 'AgentRunContext'"
+    },
+    "agent_framework:AgentResponse": {
+      "spec": "agent_framework:AgentResponse",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(*, messages: 'Message | Sequence[Message] | None' = None, response_id: 'str | None' = None, agent_id: 'str | None' = None, created_at: 'CreatedAtT | None' = None, finish_reason: 'FinishReasonLiteral | FinishReason | None' = None, usage_details: 'UsageDetails | None' = None, value: 'ResponseModelT | None' = None, response_format: 'StructuredResponseFormat' = None, continuation_token: 'ContinuationToken | None' = None, raw_representation: 'Any | None' = None, additional_properties: 'dict[str, Any] | None' = None) -> 'None'",
+      "doc_first_line": "Represents the response to an Agent run request."
+    },
+    "agent_framework:AgentResponseUpdate": {
+      "spec": "agent_framework:AgentResponseUpdate",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(*, contents: 'Sequence[Content] | None' = None, role: 'RoleLiteral | str | None' = None, author_name: 'str | None' = None, agent_id: 'str | None' = None, response_id: 'str | None' = None, message_id: 'str | None' = None, merge_mode: \"Literal['append', 'replace'] | None\" = None, created_at: 'CreatedAtT | None' = None, finish_reason: 'FinishReasonLiteral | FinishReason | None' = None, continuation_token: 'ContinuationToken | None' = None, additional_properties: 'dict[str, Any] | None' = None, raw_representation: 'Any | None' = None) -> 'None'",
+      "doc_first_line": "Represents a single streaming response chunk from an Agent."
+    },
+    "agent_framework:Content": {
+      "spec": "agent_framework:Content",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(type: 'ContentType', *, text: 'str | None' = None, protected_data: 'str | None' = None, uri: 'str | None' = None, media_type: 'str | None' = None, message: 'str | None' = None, error_code: 'str | None' = None, error_details: 'str | None' = None, usage_details: 'UsageDetails | None' = None, call_id: 'str | None' = None, name: 'str | None' = None, arguments: 'str | Mapping[str, Any] | None' = None, exception: 'str | None' = None, informational_only: 'bool' = False, result: 'Any' = None, items: 'Sequence[Content] | None' = None, file_id: 'str | None' = None, vector_store_id: 'str | None' = None, inputs: 'list[Content] | None' = None, outputs: 'list[Content] | Any | None' = None, image_id: 'str | None' = None, commands: 'list[str] | None' = None, timeout_ms: 'int | None' = None, max_output_length: 'int | None' = None, status: 'str | None' = None, actions: 'list[dict[str, Any]] | None' = None, screenshot: 'Content | None' = None, pending_safety_checks: 'list[ComputerSafetyCheck] | None' = None, acknowledged_safety_checks: 'list[ComputerSafetyCheck] | None' = None, stdout: 'str | None' = None, stderr: 'str | None' = None, exit_code: 'int | None' = None, timed_out: 'bool | None' = None, tool_name: 'str | None' = None, server_name: 'str | None' = None, output: 'Any' = None, hosted: 'bool | None' = None, id: 'str | None' = None, function_call: 'Content | None' = None, user_input_request: 'bool | None' = None, approved: 'bool | None' = None, consent_link: 'str | None' = None, merge_mode: \"Literal['append', 'replace'] | None\" = None, annotations: 'Sequence[Annotation] | None' = None, additional_properties: 'MutableMapping[str, Any] | None' = None, raw_representation: 'Any | None' = None) -> 'None'",
+      "doc_first_line": "Unified content container covering all content variants."
+    },
+    "agent_framework:ContextProvider": {
+      "spec": "agent_framework:ContextProvider",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._sessions",
+      "signature": "(source_id: 'str')",
+      "doc_first_line": "Base class for context providers."
+    },
+    "agent_framework:HistoryProvider": {
+      "spec": "agent_framework:HistoryProvider",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._sessions",
+      "signature": "(source_id: 'str', *, load_messages: 'bool' = True, store_inputs: 'bool' = True, store_context_messages: 'bool' = False, store_context_from: 'set[str] | None' = None, store_outputs: 'bool' = True)",
+      "doc_first_line": "Base class for conversation history storage providers."
+    },
+    "agent_framework:SessionContext": {
+      "spec": "agent_framework:SessionContext",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._sessions",
+      "signature": "(*, session_id: 'str | None' = None, service_session_id: 'str | ServiceSessionId | None' = None, input_messages: 'list[Message]', context_messages: 'dict[str, list[Message]] | None' = None, instructions: 'list[str] | None' = None, tools: 'list[Any] | None' = None, middleware: 'dict[str, list[MiddlewareTypes]] | None' = None, options: 'dict[str, Any] | None' = None, metadata: 'dict[str, Any] | None' = None)",
+      "doc_first_line": "Per-invocation state passed through the context provider pipeline."
+    },
+    "agent_framework:ToolApprovalMiddleware": {
+      "spec": "agent_framework:ToolApprovalMiddleware",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._harness._tool_approval",
+      "signature": "(*, source_id: 'str' = 'tool_approval', auto_approval_rules: 'Sequence[ToolApprovalRuleCallback] | None' = None) -> 'None'",
+      "doc_first_line": "Coordinate standing tool approvals and queued approval prompts for an agent."
+    },
+    "agent_framework:Executor": {
+      "spec": "agent_framework:Executor",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._executor",
+      "signature": "(id: str, *, type: str | None = None, type_: str | None = None, defer_discovery: bool = False, **_: Any) -> None",
+      "doc_first_line": "Base class for all workflow executors that process messages and perform computations."
+    },
+    "agent_framework:WorkflowContext": {
+      "spec": "agent_framework:WorkflowContext",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._workflow_context",
+      "signature": "(executor: 'Executor', source_executor_ids: 'list[str]', state: 'State', runner_context: 'RunnerContext', trace_contexts: 'list[dict[str, str]] | None' = None, source_span_ids: 'list[str] | None' = None, request_id: 'str | None' = None)",
+      "doc_first_line": "Execution context that enables executors to interact with workflows and other executors."
+    },
+    "agent_framework:handler": {
+      "spec": "agent_framework:handler",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework._workflows._executor",
+      "signature": "(func: collections.abc.Callable[[~ExecutorT, typing.Any, ~ContextT], collections.abc.Awaitable[typing.Any]] | None = None, *, input: type | types.UnionType | str | None = None, output: type | types.UnionType | str | None = None, workflow_output: type | types.UnionType | str | None = None) -> collections.abc.Callable[[~ExecutorT, typing.Any, ~ContextT], collections.abc.Awaitable[typing.Any]] | collections.abc.Callable[[collections.abc.Callable[[~ExecutorT, typing.Any, ~ContextT], collections.abc.Awaitable[typing.Any]]], collections.abc.Callable[[~ExecutorT, typing.Any, ~ContextT], collections.abc.Awaitable[typing.Any]]]",
+      "doc_first_line": "Decorator to register a handler for an executor."
+    },
+    "agent_framework:response_handler": {
+      "spec": "agent_framework:response_handler",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework._workflows._request_info_mixin",
+      "signature": "(func: collections.abc.Callable[[~ExecutorT, typing.Any, typing.Any, ~ContextT], collections.abc.Awaitable[None]] | None = None, *, request: type | types.UnionType | str | None = None, response: type | types.UnionType | str | None = None, output: type | types.UnionType | str | None = None, workflow_output: type | types.UnionType | str | None = None) -> collections.abc.Callable[[~ExecutorT, typing.Any, typing.Any, ~ContextT], collections.abc.Awaitable[None]] | collections.abc.Callable[[collections.abc.Callable[[~ExecutorT, typing.Any, typing.Any, ~ContextT], collections.abc.Awaitable[None]]], collections.abc.Callable[[~ExecutorT, typing.Any, typing.Any, ~ContextT], collections.abc.Awaitable[None]]]",
+      "doc_first_line": "Decorator to register a handler to handle responses for a request."
+    },
+    "agent_framework:CheckpointStorage": {
+      "spec": "agent_framework:CheckpointStorage",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._checkpoint",
+      "signature": "(*args, **kwargs)",
+      "doc_first_line": "Protocol for checkpoint storage backends."
+    },
+    "agent_framework:InMemoryCheckpointStorage": {
+      "spec": "agent_framework:InMemoryCheckpointStorage",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._checkpoint",
+      "signature": "() -> 'None'",
+      "doc_first_line": "In-memory checkpoint storage for testing and development."
+    },
+    "agent_framework:FileCheckpointStorage": {
+      "spec": "agent_framework:FileCheckpointStorage",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._checkpoint",
+      "signature": "(storage_path: 'str | Path', *, allowed_checkpoint_types: 'list[str] | None' = None) -> 'None'",
+      "doc_first_line": "File-based checkpoint storage for persistence."
+    },
+    "agent_framework.orchestrations:SequentialBuilder": {
+      "spec": "agent_framework.orchestrations:SequentialBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_orchestrations._sequential",
+      "signature": "(*, name: str | None = None, participants: collections.abc.Sequence[agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], checkpoint_storage: agent_framework._workflows._checkpoint.CheckpointStorage | None = None, chain_only_agent_responses: bool = False, output_from: Union[collections.abc.Sequence[str | agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], Literal['all'], NoneType] = UNSET, intermediate_output_from: Union[collections.abc.Sequence[str | agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], Literal['all', 'all_other'], NoneType] = None, ensure_trailing_user_turn: bool = False) -> None",
+      "doc_first_line": "High-level builder for sequential agent/executor workflows with shared context."
+    },
+    "agent_framework.orchestrations:ConcurrentBuilder": {
+      "spec": "agent_framework.orchestrations:ConcurrentBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_orchestrations._concurrent",
+      "signature": "(*, name: str | None = None, participants: collections.abc.Sequence[agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], checkpoint_storage: agent_framework._workflows._checkpoint.CheckpointStorage | None = None, output_from: Union[collections.abc.Sequence[str | agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], Literal['all'], NoneType] = UNSET, intermediate_output_from: Union[collections.abc.Sequence[str | agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], Literal['all', 'all_other'], NoneType] = None) -> None",
+      "doc_first_line": "High-level builder for concurrent agent workflows."
+    },
+    "agent_framework.orchestrations:MagenticBuilder": {
+      "spec": "agent_framework.orchestrations:MagenticBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_orchestrations._magentic",
+      "signature": "(*, participants: collections.abc.Sequence[agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], manager: agent_framework_orchestrations._magentic.MagenticManagerBase | None = None, manager_factory: collections.abc.Callable[[], agent_framework_orchestrations._magentic.MagenticManagerBase] | None = None, manager_agent: agent_framework._agents.SupportsAgentRun | None = None, manager_agent_factory: collections.abc.Callable[[], agent_framework._agents.SupportsAgentRun] | None = None, task_ledger: agent_framework_orchestrations._magentic._MagenticTaskLedger | None = None, task_ledger_facts_prompt: str | None = None, task_ledger_plan_prompt: str | None = None, task_ledger_full_prompt: str | None = None, task_ledger_facts_update_prompt: str | None = None, task_ledger_plan_update_prompt: str | None = None, progress_ledger_prompt: str | None = None, final_answer_prompt: str | None = None, max_stall_count: int | typing_extensions.sentinel = UNSET, max_reset_count: int | None = None, max_round_count: int | None = None, name: str | None = None, enable_plan_review: bool = False, checkpoint_storage: agent_framework._workflows._checkpoint.CheckpointStorage | None = None, output_from: Union[collections.abc.Sequence[str | agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], Literal['all'], NoneType] = UNSET, intermediate_output_from: Union[collections.abc.Sequence[str | agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], Literal['all', 'all_other'], NoneType] = None) -> None",
+      "doc_first_line": "Fluent builder for creating Magentic One multi-agent orchestration workflows."
+    },
+    "agent_framework.orchestrations:HandoffBuilder": {
+      "spec": "agent_framework.orchestrations:HandoffBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_orchestrations._handoff",
+      "signature": "(*, name: str | None = None, participants: collections.abc.Sequence[agent_framework._agents.Agent] | None = None, description: str | None = None, checkpoint_storage: agent_framework._workflows._checkpoint.CheckpointStorage | None = None, termination_condition: collections.abc.Callable[[list[agent_framework._types.Message]], bool | collections.abc.Awaitable[bool]] | None = None, output_from: Union[collections.abc.Sequence[str | agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], Literal['all'], NoneType] = UNSET, intermediate_output_from: Union[collections.abc.Sequence[str | agent_framework._agents.SupportsAgentRun | agent_framework._workflows._executor.Executor], Literal['all', 'all_other'], NoneType] = None) -> None",
+      "doc_first_line": "Fluent builder for conversational handoff workflows with multiple agents."
+    },
+    "agent_framework.orchestrations:GroupChatBuilder": {
+      "spec": "agent_framework.orchestrations:GroupChatBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_orchestrations._group_chat",
+      "signature": "(*, name: 'str | None' = None, participants: 'Sequence[SupportsAgentRun | Executor] | None' = None, participant_factories: 'Sequence[Callable[[], SupportsAgentRun | Executor]] | None' = None, orchestrator_agent: 'Agent | Callable[[], Agent] | None' = None, orchestrator: 'BaseGroupChatOrchestrator | Callable[[], BaseGroupChatOrchestrator] | None' = None, selection_func: 'GroupChatSelectionFunction | None' = None, orchestrator_name: 'str | None' = None, termination_condition: 'TerminationCondition | None' = None, max_rounds: 'int | None' = None, checkpoint_storage: 'CheckpointStorage | None' = None, output_from: \"Sequence[_ParticipantOutputSpecifier] | Literal['all'] | None\" = UNSET, intermediate_output_from: '_ParticipantIntermediateOutputSelection' = None) -> 'None'",
+      "doc_first_line": "High-level builder for group chat workflows."
+    },
+    "agent_framework.observability:configure_otel_providers": {
+      "spec": "agent_framework.observability:configure_otel_providers",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "(*, service_name: 'str | None' = None, service_version: 'str | None' = None, resource_attributes: 'dict[str, Any] | None' = None, otlp_endpoint: 'str | None' = None, otlp_protocol: 'str | None' = None, otlp_headers: 'dict[str, str] | None' = None, otlp_timeout: 'float | None' = None, otlp_compression: 'str | None' = None, enable_sensitive_data: 'bool | None' = None, enable_console_exporters: 'bool | None' = None, enable_message_events: 'bool | None' = None, otel_semconv_stability_opt_in: 'str | None' = None, exporters: 'list[LogRecordExporter | SpanExporter | MetricExporter] | None' = None, views: 'list[View] | None' = None, vs_code_extension_port: 'int | None' = None, env_file_path: 'str | None' = None, env_file_encoding: 'str | None' = None) -> 'None'",
+      "doc_first_line": "Configure otel providers and enable instrumentation for the application with OpenTelemetry."
+    },
+    "agent_framework.observability:enable_instrumentation": {
+      "spec": "agent_framework.observability:enable_instrumentation",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "(*, enable_sensitive_data: 'bool | None' = None, enable_message_events: 'bool | None' = None, force: 'bool' = False) -> 'None'",
+      "doc_first_line": "Enable instrumentation for Microsoft Agent Framework."
+    },
+    "agent_framework.observability:enable_sensitive_telemetry": {
+      "spec": "agent_framework.observability:enable_sensitive_telemetry",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "(*, force: 'bool' = False) -> 'None'",
+      "doc_first_line": "Enable capture of sensitive data in telemetry for your application."
+    },
+    "agent_framework.observability:disable_instrumentation": {
+      "spec": "agent_framework.observability:disable_instrumentation",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "() -> 'None'",
+      "doc_first_line": "Explicitly disable Agent Framework instrumentation for this process."
+    },
+    "agent_framework.observability:get_tracer": {
+      "spec": "agent_framework.observability:get_tracer",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "(instrumenting_module_name: 'str' = 'agent_framework', instrumenting_library_version: 'str' = '1.27.0', schema_url: 'str | None' = None, attributes: 'dict[str, Any] | None' = None) -> 'trace.Tracer'",
+      "doc_first_line": "Returns a Tracer for use by the given instrumentation library."
+    },
+    "agent_framework.observability:get_meter": {
+      "spec": "agent_framework.observability:get_meter",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "(name: 'str' = 'agent_framework', version: 'str' = '1.27.0', schema_url: 'str | None' = None, attributes: 'dict[str, Any] | None' = None) -> 'metrics.Meter'",
+      "doc_first_line": "Returns a Meter for Agent Framework."
+    },
+    "agent_framework.observability:create_resource": {
+      "spec": "agent_framework.observability:create_resource",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "(service_name: 'str | None' = None, service_version: 'str | None' = None, env_file_path: 'str | None' = None, env_file_encoding: 'str | None' = None, attributes: 'Mapping[str, Any] | Any' = None, **kwargs: 'Any') -> 'Resource'",
+      "doc_first_line": "Create an OpenTelemetry Resource from environment variables and parameters."
+    },
+    "agent_framework.observability:create_metric_views": {
+      "spec": "agent_framework.observability:create_metric_views",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "() -> 'list[View]'",
+      "doc_first_line": "Create the default OpenTelemetry metric views for Agent Framework."
+    },
+    "agent_framework.observability:setup_observability": {
+      "spec": "agent_framework.observability:setup_observability",
+      "status": "missing",
+      "error": "module 'agent_framework.observability' has no attribute 'setup_observability'"
+    },
+    "agent_framework:MCPStdioTool": {
+      "spec": "agent_framework:MCPStdioTool",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._mcp",
+      "signature": "(name: 'str', command: 'str | None' = None, *, tool_name_prefix: 'str | None' = None, load_tools: 'bool' = True, parse_tool_results: 'Callable[[types.CallToolResult], str | list[Content]] | None' = None, load_prompts: 'bool' = True, parse_prompt_results: 'Callable[[types.GetPromptResult], str] | None' = None, request_timeout: 'int | None' = 30, mcp_client: 'Client | None' = None, session: 'ClientSession | None' = None, description: 'str | None' = None, approval_mode: \"Literal['always_require', 'never_require'] | MCPSpecificApproval | Callable[[types.Tool | types.Prompt], Literal['always_require', 'never_require']] | None\" = None, allowed_tools: 'Collection[str] | None' = None, use_progressive_disclosure: 'bool' = False, always_load: 'Collection[str] | None' = None, args: 'list[str] | None' = None, env: 'dict[str, str] | None' = None, encoding: 'str | None' = None, client: 'SupportsChatGetResponse | None' = None, sampling_approval_callback: 'SamplingApprovalCallback | None' = None, sampling_max_tokens: 'int | None' = 4096, sampling_max_requests: 'int | None' = 25, additional_properties: 'dict[str, Any] | None' = None, task_options: 'Any | None' = None, additional_tool_argument_names: 'Sequence[str] | Mapping[str, Sequence[str]] | None' = None, max_discovery_pages: 'int | None' = 100, max_discovery_items: 'int | None' = 1000, max_host_payload_size_bytes: 'int | None' = 1048576, tool_result_content: 'MCPToolResultContentMode' = 'structured_first', **kwargs: 'Any') -> 'None'",
+      "doc_first_line": "MCP tool for connecting to stdio-based MCP servers."
+    },
+    "agent_framework:MCPWebsocketTool": {
+      "spec": "agent_framework:MCPWebsocketTool",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._mcp",
+      "signature": "(name: 'str', url: 'str', *, tool_name_prefix: 'str | None' = None, load_tools: 'bool' = True, parse_tool_results: 'Callable[[types.CallToolResult], str | list[Content]] | None' = None, load_prompts: 'bool' = True, parse_prompt_results: 'Callable[[types.GetPromptResult], str] | None' = None, request_timeout: 'int | None' = 30, session: 'ClientSession | None' = None, description: 'str | None' = None, approval_mode: \"Literal['always_require', 'never_require'] | MCPSpecificApproval | Callable[[types.Tool | types.Prompt], Literal['always_require', 'never_require']] | None\" = None, allowed_tools: 'Collection[str] | None' = None, use_progressive_disclosure: 'bool' = False, always_load: 'Collection[str] | None' = None, client: 'SupportsChatGetResponse | None' = None, sampling_approval_callback: 'SamplingApprovalCallback | None' = None, sampling_max_tokens: 'int | None' = 4096, sampling_max_requests: 'int | None' = 25, additional_properties: 'dict[str, Any] | None' = None, additional_tool_argument_names: 'Sequence[str] | Mapping[str, Sequence[str]] | None' = None, task_options: 'Any' = None, max_discovery_pages: 'int | None' = 100, max_discovery_items: 'int | None' = 1000, max_host_payload_size_bytes: 'int | None' = 1048576, tool_result_content: 'MCPToolResultContentMode' = 'structured_first', **kwargs: 'Any') -> 'None'",
+      "doc_first_line": "Deprecated compatibility symbol for the removed MCP WebSocket transport."
+    },
+    "azure.ai.projects:AIProjectClient": {
+      "spec": "azure.ai.projects:AIProjectClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.projects._patch",
+      "signature": "(endpoint: str, credential: azure.core.credentials.TokenCredential, *, allow_preview: bool = False, **kwargs: Any) -> None",
+      "doc_first_line": "AIProjectClient."
+    },
+    "azure.ai.projects.aio:AIProjectClient": {
+      "spec": "azure.ai.projects.aio:AIProjectClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.projects.aio._patch",
+      "signature": "(endpoint: str, credential: azure.core.credentials_async.AsyncTokenCredential, *, allow_preview: bool = False, **kwargs: Any) -> None",
+      "doc_first_line": "AIProjectClient."
+    },
+    "azure.monitor.opentelemetry:configure_azure_monitor": {
+      "spec": "azure.monitor.opentelemetry:configure_azure_monitor",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "azure.monitor.opentelemetry._configure",
+      "signature": "(**kwargs) -> None",
+      "doc_first_line": "This function works as a configuration layer that allows the"
+    },
+    "azure.identity:DefaultAzureCredential": {
+      "spec": "azure.identity:DefaultAzureCredential",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.identity._credentials.default",
+      "signature": "(**kwargs: Any) -> None",
+      "doc_first_line": "A credential capable of handling most Azure SDK authentication scenarios. For more information, See"
+    },
+    "azure.identity.aio:DefaultAzureCredential": {
+      "spec": "azure.identity.aio:DefaultAzureCredential",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.identity.aio._credentials.default",
+      "signature": "(**kwargs: Any) -> None",
+      "doc_first_line": "A credential capable of handling most Azure SDK authentication scenarios. See"
+    },
+    "azure.cosmos.aio:CosmosClient": {
+      "spec": "azure.cosmos.aio:CosmosClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.cosmos.aio._cosmos_client",
+      "signature": "(url: str, credential: Union[str, dict[str, str], azure.core.credentials_async.AsyncTokenCredential], *, consistency_level: Optional[str] = None, availability_strategy: Union[bool, dict[str, Any]] = False, availability_strategy_max_concurrency: Optional[int] = None, **kwargs: Any) -> None",
+      "doc_first_line": "A client-side logical representation of an Azure Cosmos DB account."
+    },
+    "mcp:ClientSession": {
+      "spec": "mcp:ClientSession",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "mcp.client.session",
+      "signature": "(read_stream: 'ReadStream[SessionMessage | Exception] | None' = None, write_stream: 'WriteStream[SessionMessage] | None' = None, read_timeout_seconds: 'float | None' = None, sampling_callback: 'SamplingFnT | None' = None, elicitation_callback: 'ElicitationFnT | None' = None, list_roots_callback: 'ListRootsFnT | None' = None, logging_callback: 'LoggingFnT | None' = None, message_handler: 'MessageHandlerFnT | None' = None, client_info: 'types.Implementation | None' = None, *, log_level: 'types.LoggingLevel | None' = None, sampling_capabilities: 'types.SamplingCapability | None' = None, extensions: 'dict[str, dict[str, Any]] | None' = None, result_claims: 'Mapping[str, Sequence[ResultClaim[Any]]] | None' = None, notification_bindings: 'Sequence[NotificationBinding[Any]] | None' = None, dispatcher: 'Dispatcher[Any] | None' = None) -> 'None'",
+      "doc_first_line": "Client half of an MCP connection, running on a `Dispatcher`."
+    },
+    "mcp.client.streamable_http:streamable_http_client": {
+      "spec": "mcp.client.streamable_http:streamable_http_client",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "mcp.client.streamable_http",
+      "signature": "(url: 'str', *, http_client: 'httpx2.AsyncClient | None' = None, terminate_on_close: 'bool' = True, max_sse_event_size: 'int | None' = 1048576) -> 'AsyncGenerator[TransportStreams, None]'",
+      "doc_first_line": "Client transport for StreamableHTTP."
+    },
+    "mcp.client.streamable_http:streamablehttp_client": {
+      "spec": "mcp.client.streamable_http:streamablehttp_client",
+      "status": "missing",
+      "error": "module 'mcp.client.streamable_http' has no attribute 'streamablehttp_client'"
+    },
+    "openai:AsyncOpenAI": {
+      "spec": "openai:AsyncOpenAI",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "openai",
+      "signature": "(*, api_key: 'str | Callable[[], Awaitable[str]] | None' = None, admin_api_key: 'str | None' = None, workload_identity: 'WorkloadIdentity | X509WorkloadIdentity | None' = None, organization: 'str | None' = None, project: 'str | None' = None, webhook_secret: 'str | None' = None, provider: '_Provider | None' = None, base_url: 'str | httpx2.URL | None | NotGiven' = NOT_GIVEN, data_residency: 'DataResidency | None' = None, websocket_base_url: 'str | httpx2.URL | None' = None, timeout: 'float | Timeout | None | NotGiven' = NOT_GIVEN, max_retries: 'int' = 2, default_headers: 'Mapping[str, str] | None' = None, default_query: 'Mapping[str, object] | None' = None, http_client: 'httpx2.AsyncClient | None' = None, _strict_response_validation: 'bool' = False, _enforce_credentials: 'bool' = True) -> 'None'",
+      "doc_first_line": "Abstract base class for generic types."
+    },
+    "openai:AsyncAzureOpenAI": {
+      "spec": "openai:AsyncAzureOpenAI",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "openai.lib.azure",
+      "signature": "(*, azure_endpoint: 'str | None' = None, azure_deployment: 'str | None' = None, api_version: 'str | None' = None, api_key: 'str | Callable[[], Awaitable[str]] | None' = None, admin_api_key: 'str | None' = None, workload_identity: 'WorkloadIdentity | X509WorkloadIdentity | None' = None, azure_ad_token: 'str | None' = None, azure_ad_token_provider: 'AsyncAzureADTokenProvider | None' = None, organization: 'str | None' = None, project: 'str | None' = None, webhook_secret: 'str | None' = None, base_url: 'str | None' = None, websocket_base_url: 'str | httpx2.URL | None' = None, timeout: 'float | Timeout | None | NotGiven' = NOT_GIVEN, max_retries: 'int' = 2, default_headers: 'Mapping[str, str] | None' = None, default_query: 'Mapping[str, object] | None' = None, http_client: 'httpx2.AsyncClient | None' = None, _strict_response_validation: 'bool' = False, _enforce_credentials: 'bool' = True) -> 'None'",
+      "doc_first_line": "Abstract base class for generic types."
+    },
+    "azure.search.documents.knowledgebases:KnowledgeBaseRetrievalClient": {
+      "spec": "azure.search.documents.knowledgebases:KnowledgeBaseRetrievalClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.search.documents.knowledgebases._patch",
+      "signature": "(endpoint: str, credential: Union[azure.core.credentials.AzureKeyCredential, azure.core.credentials.TokenCredential], **kwargs: Any) -> None",
+      "doc_first_line": "KnowledgeBaseRetrievalClient."
+    },
+    "azure.search.documents.knowledgebases.aio:KnowledgeBaseRetrievalClient": {
+      "spec": "azure.search.documents.knowledgebases.aio:KnowledgeBaseRetrievalClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.search.documents.knowledgebases.aio._patch",
+      "signature": "(endpoint: str, credential: Union[azure.core.credentials.AzureKeyCredential, azure.core.credentials_async.AsyncTokenCredential], **kwargs: Any) -> None",
+      "doc_first_line": "KnowledgeBaseRetrievalClient."
+    },
+    "azure.search.documents.indexes:SearchIndexClient": {
+      "spec": "azure.search.documents.indexes:SearchIndexClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.search.documents.indexes._patch",
+      "signature": "(endpoint: str, credential: Union[azure.core.credentials.AzureKeyCredential, azure.core.credentials.TokenCredential], **kwargs: Any) -> None",
+      "doc_first_line": "SearchIndexClient."
+    },
+    "azure.ai.evaluation:GroundednessEvaluator": {
+      "spec": "azure.ai.evaluation:GroundednessEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._groundedness._groundedness",
+      "signature": "(model_config, *, threshold=3, credential=None, **kwargs)",
+      "doc_first_line": "Evaluates groundedness score for a given query (optional), response, and context or a multi-turn conversation,"
+    },
+    "azure.ai.evaluation:RelevanceEvaluator": {
+      "spec": "azure.ai.evaluation:RelevanceEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._relevance._relevance",
+      "signature": "(model_config, *, credential=None, threshold=3, **kwargs)",
+      "doc_first_line": "Evaluates relevance score for a given query and response or a multi-turn conversation, including reasoning."
+    },
+    "azure.ai.evaluation:CoherenceEvaluator": {
+      "spec": "azure.ai.evaluation:CoherenceEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._coherence._coherence",
+      "signature": "(model_config, *, threshold=3, credential=None, **kwargs)",
+      "doc_first_line": "Evaluates coherence score for a given query and response or a multi-turn conversation, including reasoning."
+    },
+    "azure.ai.evaluation:FluencyEvaluator": {
+      "spec": "azure.ai.evaluation:FluencyEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._fluency._fluency",
+      "signature": "(model_config, *, credential=None, threshold=3, **kwargs)",
+      "doc_first_line": "Evaluates the fluency of a given response or a multi-turn conversation, including reasoning."
+    },
+    "azure.ai.evaluation:SimilarityEvaluator": {
+      "spec": "azure.ai.evaluation:SimilarityEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._similarity._similarity",
+      "signature": "(model_config, *, threshold=3, credential=None, **kwargs)",
+      "doc_first_line": "Evaluates similarity score for a given query, response, and ground truth."
+    },
+    "azure.ai.evaluation:RetrievalEvaluator": {
+      "spec": "azure.ai.evaluation:RetrievalEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._retrieval._retrieval",
+      "signature": "(model_config, *, threshold: float = 3, credential=None, **kwargs)",
+      "doc_first_line": "Evaluates retrieval score for a given query and context or a multi-turn conversation, including reasoning."
+    },
+    "azure.ai.evaluation:ResponseCompletenessEvaluator": {
+      "spec": "azure.ai.evaluation:ResponseCompletenessEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._response_completeness._response_completeness",
+      "signature": "(model_config, *, threshold: Optional[float] = 3, credential=None, **kwargs)",
+      "doc_first_line": ".. note::    This is an experimental class, and may change at any time. Please see https://aka.ms/azuremlexperimental for more information."
+    },
+    "azure.ai.evaluation:IntentResolutionEvaluator": {
+      "spec": "azure.ai.evaluation:IntentResolutionEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._intent_resolution._intent_resolution",
+      "signature": "(model_config, *, threshold=3, credential=None, **kwargs)",
+      "doc_first_line": ".. note::    This is an experimental class, and may change at any time. Please see https://aka.ms/azuremlexperimental for more information."
+    },
+    "azure.ai.evaluation:ToolCallAccuracyEvaluator": {
+      "spec": "azure.ai.evaluation:ToolCallAccuracyEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._tool_call_accuracy._tool_call_accuracy",
+      "signature": "(model_config, *, threshold=3, credential=None, **kwargs)",
+      "doc_first_line": ".. note::    This is an experimental class, and may change at any time. Please see https://aka.ms/azuremlexperimental for more information."
+    },
+    "azure.ai.evaluation:TaskAdherenceEvaluator": {
+      "spec": "azure.ai.evaluation:TaskAdherenceEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._task_adherence._task_adherence",
+      "signature": "(model_config, *, threshold=1, credential=None, probability_threshold=None, **kwargs)",
+      "doc_first_line": ".. note::    This is an experimental class, and may change at any time. Please see https://aka.ms/azuremlexperimental for more information."
+    },
+    "azure.ai.evaluation:ContentSafetyEvaluator": {
+      "spec": "azure.ai.evaluation:ContentSafetyEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._content_safety._content_safety",
+      "signature": "(credential, azure_ai_project, *, violence_threshold: int = 3, sexual_threshold: int = 3, self_harm_threshold: int = 3, hate_unfairness_threshold: int = 3, **kwargs)",
+      "doc_first_line": ".. note::    This is an experimental class, and may change at any time. Please see https://aka.ms/azuremlexperimental for more information."
+    },
+    "azure.ai.evaluation:ProtectedMaterialEvaluator": {
+      "spec": "azure.ai.evaluation:ProtectedMaterialEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._protected_material._protected_material",
+      "signature": "(credential, azure_ai_project, **kwargs)",
+      "doc_first_line": ".. note::    This is an experimental class, and may change at any time. Please see https://aka.ms/azuremlexperimental for more information."
+    },
+    "azure.ai.evaluation:IndirectAttackEvaluator": {
+      "spec": "azure.ai.evaluation:IndirectAttackEvaluator",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation._evaluators._xpia.xpia",
+      "signature": "(credential, azure_ai_project, **kwargs)",
+      "doc_first_line": ".. note::    This is an experimental class, and may change at any time. Please see https://aka.ms/azuremlexperimental for more information."
+    },
+    "azure.ai.evaluation:evaluate": {
+      "spec": "azure.ai.evaluation:evaluate",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "azure.ai.evaluation._evaluate._evaluate",
+      "signature": "(*, data: Union[str, os.PathLike], evaluators: Dict[str, Union[Callable, azure.ai.evaluation._aoai.aoai_grader.AzureOpenAIGrader]], evaluation_name: Optional[str] = None, target: Optional[Callable] = None, evaluator_config: Optional[Dict[str, azure.ai.evaluation._model_configurations.EvaluatorConfig]] = None, azure_ai_project: Union[str, azure.ai.evaluation._model_configurations.AzureAIProject, NoneType] = None, output_path: Union[str, os.PathLike, NoneType] = None, fail_on_evaluator_errors: bool = False, tags: Optional[Dict[str, str]] = None, **kwargs) -> azure.ai.evaluation._model_configurations.EvaluationResult",
+      "doc_first_line": "Evaluates target or data with built-in or custom evaluators. If both target and data are provided,"
+    },
+    "azure.ai.evaluation.red_team:RedTeam": {
+      "spec": "azure.ai.evaluation.red_team:RedTeam",
+      "status": "import_error",
+      "error": "ImportError: Could not import Pyrit. Please install the dependency with `pip install azure-ai-evaluation[redteam]`."
+    },
+    "microsoft_agents.hosting.core:Storage": {
+      "spec": "microsoft_agents.hosting.core:Storage",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.storage.storage",
+      "signature": "(/, *args, **kwargs)",
+      "doc_first_line": "Abstract base class for storage implementations."
+    },
+    "microsoft_agents.hosting.core:MemoryStorage": {
+      "spec": "microsoft_agents.hosting.core:MemoryStorage",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.storage.memory_storage",
+      "signature": "(state: dict[str, typing.MutableMapping[str, typing.Any]] | None = None)",
+      "doc_first_line": "In-memory storage implementation for testing and development purposes."
+    },
+    "microsoft_agents.hosting.core:Authorization": {
+      "spec": "microsoft_agents.hosting.core:Authorization",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.app.oauth.authorization",
+      "signature": "(storage: 'Storage', connection_manager: 'Connections', auth_handlers: 'list[AuthHandlerConfig] | dict[str, AuthHandlerConfig] | None' = None, auto_sign_in: 'bool | None' = None, _deprecated_use_cache: 'bool' = False, *, config: 'Configuration | AuthorizationConfig | None' = None, use_cache: 'bool' = False, **kwargs)",
+      "doc_first_line": "Class responsible for managing authorization flows."
+    },
+    "microsoft_agents.hosting.core:AgentApplication": {
+      "spec": "microsoft_agents.hosting.core:AgentApplication",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.app.agent_application",
+      "signature": "(options: 'ApplicationOptions | None' = None, *, connection_manager: 'Connections | None' = None, authorization: 'Authorization | None' = None, **kwargs) -> 'None'",
+      "doc_first_line": "AgentApplication class for routing and processing incoming requests."
+    },
+    "microsoft_agents.hosting.core:TurnContext": {
+      "spec": "microsoft_agents.hosting.core:TurnContext",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.turn_context",
+      "signature": "(adapter_or_context, request: 'Activity | None' = None, identity: 'ClaimsIdentity | None' = None)",
+      "doc_first_line": "Base class for protocol classes."
+    },
+    "microsoft_agents.hosting.core:TurnState": {
+      "spec": "microsoft_agents.hosting.core:TurnState",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.app.state.turn_state",
+      "signature": "(*agent_states: 'AgentState') -> 'None'",
+      "doc_first_line": "Default Turn State"
+    },
+    "microsoft_agents.hosting.core:StreamingResponse": {
+      "spec": "microsoft_agents.hosting.core:StreamingResponse",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.app.streaming.streaming_response",
+      "signature": "(context: 'TurnContext')",
+      "doc_first_line": "A helper class for streaming responses to the client."
+    },
+    "microsoft_agents.hosting.core.app.streaming:StreamingResponse": {
+      "spec": "microsoft_agents.hosting.core.app.streaming:StreamingResponse",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.app.streaming.streaming_response",
+      "signature": "(context: 'TurnContext')",
+      "doc_first_line": "A helper class for streaming responses to the client."
+    },
+    "microsoft_agents.hosting.aiohttp:CloudAdapter": {
+      "spec": "microsoft_agents.hosting.aiohttp:CloudAdapter",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.aiohttp.cloud_adapter",
+      "signature": "(*, connection_manager: microsoft_agents.hosting.core.authorization.connections.connections.Connections | None = None, channel_service_client_factory: microsoft_agents.hosting.core.channel_service_client_factory_base.ChannelServiceClientFactoryBase | None = None, channel_service_client_factory_options: dict | None = None, host_validator: microsoft_agents.hosting.core.security.outbound_host_validator.OutboundHostValidator | None = None)",
+      "doc_first_line": "CloudAdapter for aiohttp web framework."
+    },
+    "microsoft_agents.hosting.aiohttp:start_agent_process": {
+      "spec": "microsoft_agents.hosting.aiohttp:start_agent_process",
+      "status": "present",
+      "kind": "async_function",
+      "defined_in": "microsoft_agents.hosting.aiohttp._start_agent_process",
+      "signature": "(request: aiohttp.web_request.Request, agent_application: microsoft_agents.hosting.core.app.agent_application.AgentApplication, adapter: microsoft_agents.hosting.aiohttp.cloud_adapter.CloudAdapter) -> Optional[aiohttp.web_response.Response]",
+      "doc_first_line": "Starts the agent host with the provided adapter and agent application."
+    },
+    "microsoft_agents.hosting.aiohttp:jwt_authorization_middleware": {
+      "spec": "microsoft_agents.hosting.aiohttp:jwt_authorization_middleware",
+      "status": "present",
+      "kind": "async_function",
+      "defined_in": "microsoft_agents.hosting.aiohttp.jwt_authorization_middleware",
+      "signature": "(request: aiohttp.web_request.Request, handler)",
+      "doc_first_line": "JWT Authorization Middleware for aiohttp endpoints."
+    },
+    "microsoft_agents.authentication.msal:MsalConnectionManager": {
+      "spec": "microsoft_agents.authentication.msal:MsalConnectionManager",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.authentication.msal.msal_connection_manager",
+      "signature": "(connections_configurations: dict[str, microsoft_agents.hosting.core.authorization.connections.agent_auth_configuration.AgentAuthConfiguration] | None = None, connections_map: list[dict[str, str]] | None = None, *, config: microsoft_agents.activity.config.configuration.Configuration | None = None, **kwargs)",
+      "doc_first_line": "Connection manager that uses :class:`MsalAuth` as the token provider."
+    },
+    "microsoft_agents.activity:load_configuration_from_env": {
+      "spec": "microsoft_agents.activity:load_configuration_from_env",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "microsoft_agents.activity.config._load_configuration",
+      "signature": "(env_vars: Mapping[str, Any]) -> microsoft_agents.activity.config.configuration.Configuration",
+      "doc_first_line": "Load application settings from environment variables or a dictionary."
+    },
+    "microsoft_agents.activity:Activity": {
+      "spec": "microsoft_agents.activity:Activity",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.activity.activity",
+      "signature": "(/, **data: 'Any') -> 'None'",
+      "doc_first_line": "An Activity is the basic communication type for the protocol."
+    },
+    "microsoft_agents.hosting.core:load_configuration_from_env": {
+      "spec": "microsoft_agents.hosting.core:load_configuration_from_env",
+      "status": "missing",
+      "error": "module 'microsoft_agents.hosting.core' has no attribute 'load_configuration_from_env'"
+    },
+    "agent_framework_a2a:A2AAgent": {
+      "spec": "agent_framework_a2a:A2AAgent",
+      "status": "not_installed",
+      "error": "ModuleNotFoundError: No module named 'agent_framework_a2a'"
+    },
+    "agent_framework_declarative:AgentFactory": {
+      "spec": "agent_framework_declarative:AgentFactory",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_declarative._loader",
+      "signature": "(*, client: 'SupportsChatGetResponse | None' = None, bindings: 'Mapping[str, Any] | None' = None, connections: 'Mapping[str, Any] | None' = None, client_kwargs: 'Mapping[str, Any] | None' = None, additional_mappings: 'Mapping[str, ProviderTypeMapping] | None' = None, default_provider: 'str' = 'Foundry', safe_mode: 'bool' = True, env_file_path: 'str | None' = None, env_file_encoding: 'str | None' = None) -> 'None'",
+      "doc_first_line": "Factory for creating Agent instances from declarative YAML definitions."
+    },
+    "agent_framework_purview:PurviewPolicyMiddleware": {
+      "spec": "agent_framework_purview:PurviewPolicyMiddleware",
+      "status": "not_installed",
+      "error": "ModuleNotFoundError: No module named 'agent_framework_purview'"
+    },
+    "agent_framework_azure_ai_search:AzureAISearchContextProvider": {
+      "spec": "agent_framework_azure_ai_search:AzureAISearchContextProvider",
+      "status": "not_installed",
+      "error": "ModuleNotFoundError: No module named 'agent_framework_azure_ai_search'"
+    }
+  },
+  "probes": {
+    "agent_session_message_workflow": {
+      "AgentSession": {
+        "init": "(self, *, session_id: 'str | None' = None, service_session_id: 'str | ServiceSessionId | None' = None)"
+      },
+      "Message": {
+        "init": "(self, role: 'RoleLiteral | str', contents: 'Sequence[Content | str | Mapping[str, Any]] | None' = None, *, author_name: 'str | None' = None, message_id: 'str | None' = None, additional_properties: 'MutableMapping[str, Any] | None' = None, raw_representation: 'Any | None' = None) -> 'None'"
+      },
+      "WorkflowEvent": {
+        "init": "(self, type: 'WorkflowEventType', data: 'DataT | None' = None, *, origin: 'WorkflowEventSource | None' = None, state: 'WorkflowRunState | None' = None, details: 'WorkflowErrorDetails | None' = None, executor_id: 'str | None' = None, request_id: 'str | None' = None, source_executor_id: 'str | None' = None, request_type: 'builtins.type[Any] | None' = None, response_type: 'builtins.type[Any] | None' = None, iteration: 'int | None' = None) -> 'None'"
+      },
+      "WorkflowBuilder": {
+        "init": "(self, max_iterations: 'int' = 100, name: 'str | None' = None, description: 'str | None' = None, *, start_executor: 'Executor | SupportsAgentRun', checkpoint_storage: 'CheckpointStorage | None' = None, output_from: \"list[Executor | SupportsAgentRun] | Literal['all'] | None\" = <object object at 0x0000015970B45380>, intermediate_output_from: '_IntermediateOutputSelection' = <object object at 0x0000015970B45380>, output_executors: 'list[Executor | SupportsAgentRun] | None' = <object object at 0x0000015970B45380>)"
+      },
+      "Agent.run": "(self, messages: 'AgentRunInputs | None' = None, *, stream: 'bool' = False, session: 'AgentSession | None' = None, middleware: 'Sequence[MiddlewareTypes] | None' = None, tools: 'ToolTypes | Callable[..., Any] | Sequence[ToolTypes | Callable[..., Any]] | None' = None, options: 'OptionsCoT | ChatOptions[Any] | None' = None, compaction_strategy: 'CompactionStrategy | None' = None, tokenizer: 'TokenizerProtocol | None' = None, function_invocation_kwargs: 'Mapping[str, Any] | None' = None, client_kwargs: 'Mapping[str, Any] | None' = None) -> 'Awaitable[AgentResponse[Any]] | ResponseStream[AgentResponseUpdate, AgentResponse[Any]]'",
+      "Agent.create_session": "(self, *, session_id: 'str | None' = None) -> 'AgentSession'",
+      "WorkflowBuilder.members": [
+        "add_chain",
+        "add_edge",
+        "add_fan_in_edges",
+        "add_fan_out_edges",
+        "add_multi_selection_edge_group",
+        "add_switch_case_edge_group",
+        "build"
+      ],
+      "WorkflowContext.members": [
+        "add_event",
+        "get_runtime_tools",
+        "get_sent_messages",
+        "get_source_executor_id",
+        "get_state",
+        "get_yielded_outputs",
+        "is_streaming",
+        "request_id",
+        "request_info",
+        "send_message",
+        "set_state",
+        "source_executor_ids",
+        "state",
+        "yield_output"
+      ]
+    },
+    "middleware": {
+      "status": "present",
+      "public_names": [
+        "AgentContext",
+        "AgentLoopMiddleware",
+        "AgentMiddleware",
+        "AgentMiddlewareLayer",
+        "AgentMiddlewareTypes",
+        "ChatAndFunctionMiddlewareTypes",
+        "ChatContext",
+        "ChatMiddleware",
+        "ChatMiddlewareLayer",
+        "ChatMiddlewareTypes",
+        "FunctionInvocationContext",
+        "FunctionMiddleware",
+        "FunctionMiddlewareTypes",
+        "InProcRunnerContext",
+        "MessageInjectionMiddleware",
+        "MiddlewareBundle",
+        "MiddlewareException",
+        "MiddlewareFailure",
+        "MiddlewareTermination",
+        "MiddlewareType",
+        "MiddlewareTypes",
+        "RunContext",
+        "RunnerContext",
+        "SessionContext",
+        "SkillsSourceContext",
+        "ToolApprovalMiddleware",
+        "WorkflowContext"
+      ],
+      "contexts": {
+        "AgentContext": {
+          "init_params": [
+            "agent",
+            "messages",
+            "session",
+            "tools",
+            "options",
+            "stream",
+            "compaction_strategy",
+            "tokenizer",
+            "metadata",
+            "result",
+            "kwargs",
+            "client_kwargs",
+            "function_invocation_kwargs",
+            "stream_transform_hooks",
+            "stream_result_hooks",
+            "stream_cleanup_hooks"
+          ]
+        },
+        "ChatContext": {
+          "init_params": [
+            "client",
+            "messages",
+            "options",
+            "stream",
+            "session",
+            "metadata",
+            "result",
+            "kwargs",
+            "function_invocation_kwargs",
+            "stream_transform_hooks",
+            "stream_result_hooks",
+            "stream_cleanup_hooks"
+          ]
+        },
+        "FunctionInvocationContext": {
+          "init_params": [
+            "function",
+            "arguments",
+            "session",
+            "metadata",
+            "result",
+            "kwargs",
+            "tools",
+            "parent_service_session_state_keys"
+          ]
+        }
+      },
+      "AgentMiddleware.process": "(self, context: 'AgentContext', call_next: 'Callable[[], Awaitable[None]]') -> 'None'"
+    },
+    "observability": {
+      "status": "present",
+      "functions": {
+        "configure_otel_providers": "(*, service_name: 'str | None' = None, service_version: 'str | None' = None, resource_attributes: 'dict[str, Any] | None' = None, otlp_endpoint: 'str | None' = None, otlp_protocol: 'str | None' = None, otlp_headers: 'dict[str, str] | None' = None, otlp_timeout: 'float | None' = None, otlp_compression: 'str | None' = None, enable_sensitive_data: 'bool | None' = None, enable_console_exporters: 'bool | None' = None, enable_message_events: 'bool | None' = None, otel_semconv_stability_opt_in: 'str | None' = None, exporters: 'list[LogRecordExporter | SpanExporter | MetricExporter] | None' = None, views: 'list[View] | None' = None, vs_code_extension_port: 'int | None' = None, env_file_path: 'str | None' = None, env_file_encoding: 'str | None' = None) -> 'None'",
+        "enable_instrumentation": "(*, enable_sensitive_data: 'bool | None' = None, enable_message_events: 'bool | None' = None, force: 'bool' = False) -> 'None'",
+        "enable_sensitive_telemetry": "(*, force: 'bool' = False) -> 'None'",
+        "disable_instrumentation": "() -> 'None'",
+        "get_tracer": "(instrumenting_module_name: 'str' = 'agent_framework', instrumenting_library_version: 'str' = '1.27.0', schema_url: 'str | None' = None, attributes: 'dict[str, Any] | None' = None) -> 'trace.Tracer'",
+        "get_meter": "(name: 'str' = 'agent_framework', version: 'str' = '1.27.0', schema_url: 'str | None' = None, attributes: 'dict[str, Any] | None' = None) -> 'metrics.Meter'",
+        "create_resource": "(service_name: 'str | None' = None, service_version: 'str | None' = None, env_file_path: 'str | None' = None, env_file_encoding: 'str | None' = None, attributes: 'Mapping[str, Any] | Any' = None, **kwargs: 'Any') -> 'Resource'",
+        "create_metric_views": "() -> 'list[View]'",
+        "setup_observability": "missing"
+      },
+      "env_settings_class": "(**kwargs: 'Any') -> 'None'"
+    },
+    "azure_monitor_configure": {
+      "status": "present",
+      "signature": "(**kwargs) -> None",
+      "kwargs_documented_or_read": {
+        "views": true,
+        "span_processors": true,
+        "credential": true,
+        "connection_string": true,
+        "enable_live_metrics": true,
+        "logger_name": true,
+        "instrumentation_options": true,
+        "resource": true,
+        "disable_logging": true,
+        "disable_tracing": true,
+        "disable_metrics": true,
+        "metric_readers": true,
+        "log_record_processors": true,
+        "sampling_ratio": true
+      }
+    },
+    "ai_project_client_telemetry": {
+      "sync": {
+        "has_telemetry_property": true,
+        "telemetry_type": "TelemetryOperations",
+        "get_application_insights_connection_string": "() -> str",
+        "is_coroutine": false,
+        "client_attrs": [
+          "agent_insight_monitors",
+          "agents",
+          "beta",
+          "connections",
+          "datasets",
+          "deployments",
+          "evaluation_rules",
+          "evaluators",
+          "indexes",
+          "skills",
+          "telemetry",
+          "toolboxes",
+          "voice_agents"
+        ]
+      },
+      "aio": {
+        "has_telemetry_property": true,
+        "telemetry_type": "TelemetryOperations",
+        "get_application_insights_connection_string": "() -> str",
+        "is_coroutine": true,
+        "client_attrs": [
+          "agent_insight_monitors",
+          "agents",
+          "beta",
+          "connections",
+          "datasets",
+          "deployments",
+          "evaluation_rules",
+          "evaluators",
+          "indexes",
+          "skills",
+          "telemetry",
+          "toolboxes",
+          "voice_agents"
+        ]
+      }
+    },
+    "knowledge_base_retrieval_client": {
+      "sync": {
+        "status": "present",
+        "init": "(self, endpoint: str, credential: Union[azure.core.credentials.AzureKeyCredential, azure.core.credentials.TokenCredential], **kwargs: Any) -> None",
+        "retrieve": "(self, retrieval_request: Union[azure.search.documents.knowledgebases.models._models.KnowledgeBaseRetrievalRequest, azure.search.documents.knowledgebases.types.KnowledgeBaseRetrievalRequest, IO[bytes]], *, query_source_authorization: Optional[str] = None, **kwargs: Any) -> azure.search.documents.knowledgebases.models._models.KnowledgeBaseRetrievalResponse",
+        "retrieve_has_x_ms_query_source_authorization_param": true,
+        "retrieve_params": [
+          "self",
+          "retrieval_request",
+          "query_source_authorization",
+          "kwargs"
+        ],
+        "source_mentions_x_ms_query_source_authorization": false
+      },
+      "aio": {
+        "status": "present",
+        "init": "(self, endpoint: str, credential: Union[azure.core.credentials.AzureKeyCredential, azure.core.credentials_async.AsyncTokenCredential], **kwargs: Any) -> None",
+        "retrieve": "(self, retrieval_request: Union[azure.search.documents.knowledgebases.models._models.KnowledgeBaseRetrievalRequest, azure.search.documents.knowledgebases.types.KnowledgeBaseRetrievalRequest, IO[bytes]], *, query_source_authorization: Optional[str] = None, **kwargs: Any) -> azure.search.documents.knowledgebases.models._models.KnowledgeBaseRetrievalResponse",
+        "retrieve_has_x_ms_query_source_authorization_param": true,
+        "retrieve_params": [
+          "self",
+          "retrieval_request",
+          "query_source_authorization",
+          "kwargs"
+        ],
+        "source_mentions_x_ms_query_source_authorization": false
+      }
+    },
+    "mcp": {
+      "MCPStreamableHTTPTool.__init__": "(self, name: 'str', url: 'str | None' = None, *, tool_name_prefix: 'str | None' = None, load_tools: 'bool' = True, parse_tool_results: 'Callable[[types.CallToolResult], str | list[Content]] | None' = None, load_prompts: 'bool' = True, parse_prompt_results: 'Callable[[types.GetPromptResult], str] | None' = None, request_timeout: 'int | None' = 30, mcp_client: 'Client | None' = None, session: 'ClientSession | None' = None, description: 'str | None' = None, approval_mode: \"Literal['always_require', 'never_require'] | MCPSpecificApproval | Callable[[types.Tool | types.Prompt], Literal['always_require', 'never_require']] | None\" = None, allowed_tools: 'Collection[str] | None' = None, use_progressive_disclosure: 'bool' = False, always_load: 'Collection[str] | None' = None, terminate_on_close: 'bool | None' = None, client: 'SupportsChatGetResponse | None' = None, sampling_approval_callback: 'SamplingApprovalCallback | None' = None, sampling_max_tokens: 'int | None' = 4096, sampling_max_requests: 'int | None' = 25, additional_properties: 'dict[str, Any] | None' = None, http_client: 'httpx2.AsyncClient | None' = None, static_headers: 'Mapping[str, str] | None' = None, header_provider: 'Callable[[dict[str, Any]], dict[str, str]] | None' = None, additional_tool_argument_names: 'Sequence[str] | Mapping[str, Sequence[str]] | None' = None, task_options: 'Any' = None, max_discovery_pages: 'int | None' = 100, max_discovery_items: 'int | None' = 1000, max_host_payload_size_bytes: 'int | None' = 1048576, tool_result_content: 'MCPToolResultContentMode' = 'structured_first', **kwargs: 'Any') -> 'None'",
+      "mcp.client.streamable_http:streamable_http_client": "present",
+      "mcp.client.streamable_http:streamablehttp_client": "missing"
+    },
+    "microsoft_agents": {
+      "distributions": {
+        "microsoft-agents-hosting-core": "1.10.0",
+        "microsoft-agents-hosting-aiohttp": "1.10.0",
+        "microsoft-agents-authentication-msal": "1.10.0",
+        "microsoft-agents-activity": "1.10.0"
+      },
+      "status": "present",
+      "hosting_core_public_names": [
+        "AccessTokenProviderBase",
+        "ActivityHandler",
+        "Agent",
+        "AgentApplication",
+        "AgentAuthConfiguration",
+        "AgentConversationReference",
+        "AgentState",
+        "AgenticHeaderProvider",
+        "AgenticUserAuthorization",
+        "AnonymousTokenProvider",
+        "ApplicationError",
+        "ApplicationOptions",
+        "AuthHandler",
+        "AuthHandlerConfig",
+        "AuthTypes",
+        "AuthenticationConstants",
+        "Authorization",
+        "AuthorizationConfig",
+        "CardFactory",
+        "ChannelAdapter",
+        "ChannelApiHandlerProtocol",
+        "ChannelFactoryProtocol",
+        "ChannelHostConfiguration",
+        "ChannelHostProtocol",
+        "ChannelInfo",
+        "ChannelInfoProtocol",
+        "ChannelProtocol",
+        "ChannelServiceAdapter",
+        "ChannelServiceClientFactoryBase",
+        "ChannelServiceRoutes",
+        "ChannelsConfiguration",
+        "Citation",
+        "CitationUtil",
+        "ClaimsIdentity",
+        "ConfigurationChannelHost",
+        "ConnectionManager",
+        "ConnectionSettingsBase",
+        "Connections",
+        "ConnectorClient",
+        "ConnectorClientBase",
+        "ConversationConstants",
+        "ConversationIdFactory",
+        "ConversationIdFactoryOptions",
+        "ConversationIdFactoryProtocol",
+        "ConversationState",
+        "ErrorMessage",
+        "ErrorResources",
+        "HeaderPropagationContext",
+        "HeaderValueProvider",
+        "HttpAdapterBase",
+        "HttpAgentChannel",
+        "HttpAgentChannelFactory",
+        "HttpRequestProtocol",
+        "HttpResponse",
+        "HttpResponseFactory",
+        "InputFile",
+        "InputFileDownloader",
+        "JwtTokenValidator",
+        "MemoryStorage",
+        "MessageFactory",
+        "Middleware",
+        "MiddlewareSet",
+        "OutboundHostValidator",
+        "Query",
+        "RestChannelServiceClientFactory",
+        "RouteHandler",
+        "RouteRank",
+        "RouteSelector",
+        "State",
+        "StatePropertyAccessor",
+        "StateT",
+        "Storage",
+        "StoreItem",
+        "StreamingResponse",
+        "TeamsConnectorClient",
+        "TempState",
+        "TurnContext",
+        "TurnState",
+        "TypingIndicator",
+        "UserState",
+        "UserTokenClient",
+        "UserTokenClientBase",
+        "activity_handler",
+        "agent",
+        "app",
+        "authorization",
+        "card_factory",
+        "channel_adapter",
+        "channel_api_handler_protocol",
+        "channel_service_adapter",
+        "channel_service_client_factory_base",
+        "client",
+        "connector",
+        "error_resources",
+        "errors",
+        "get_product_info",
+        "header_propagation",
+        "http",
+        "message_factory",
+        "middleware_set",
+        "rest_channel_service_client_factory",
+        "security",
+        "state",
+        "storage",
+        "telemetry",
+        "turn_context"
+      ]
+    },
+    "azure_ai_evaluation": {
+      "status": "present",
+      "evaluator_classes": [
+        "BleuScoreEvaluator",
+        "CodeVulnerabilityEvaluator",
+        "CoherenceEvaluator",
+        "ContentSafetyEvaluator",
+        "DocumentRetrievalEvaluator",
+        "F1ScoreEvaluator",
+        "FluencyEvaluator",
+        "GleuScoreEvaluator",
+        "GroundednessEvaluator",
+        "GroundednessProEvaluator",
+        "HateUnfairnessEvaluator",
+        "IndirectAttackEvaluator",
+        "IntentResolutionEvaluator",
+        "MeteorScoreEvaluator",
+        "ProtectedMaterialEvaluator",
+        "QAEvaluator",
+        "RelevanceEvaluator",
+        "ResponseCompletenessEvaluator",
+        "RetrievalEvaluator",
+        "RougeScoreEvaluator",
+        "SelfHarmEvaluator",
+        "SexualEvaluator",
+        "SimilarityEvaluator",
+        "TaskAdherenceEvaluator",
+        "ToolCallAccuracyEvaluator",
+        "UngroundedAttributesEvaluator",
+        "ViolenceEvaluator",
+        "_ToolCallSuccessEvaluator",
+        "_ToolOutputUtilizationEvaluator"
+      ],
+      "other_public": [
+        "AzureAIProject",
+        "AzureOpenAIGrader",
+        "AzureOpenAILabelGrader",
+        "AzureOpenAIModelConfiguration",
+        "AzureOpenAIPythonGrader",
+        "AzureOpenAIScoreModelGrader",
+        "AzureOpenAIStringCheckGrader",
+        "AzureOpenAITextSimilarityGrader",
+        "Conversation",
+        "EvaluationResult",
+        "EvaluatorConfig",
+        "Message",
+        "OpenAIModelConfiguration",
+        "RougeType",
+        "evaluate",
+        "simulator"
+      ]
+    },
+    "openai_params": {
+      "status": "present",
+      "openai_version": "3.66.0",
+      "chat_completions_create_params": {
+        "max_tokens": true,
+        "max_completion_tokens": true,
+        "reasoning_effort": true,
+        "verbosity": true,
+        "temperature": true,
+        "top_p": true,
+        "tools": true,
+        "response_format": true,
+        "prompt_cache_key": true,
+        "service_tier": true
+      },
+      "responses_create_params": {
+        "max_output_tokens": true,
+        "reasoning": true,
+        "text": true,
+        "temperature": true,
+        "previous_response_id": true,
+        "conversation": true,
+        "tools": true
+      },
+      "azure_openai_init": "(self, *, azure_endpoint: 'str | None' = None, azure_deployment: 'str | None' = None, api_version: 'str | None' = None, api_key: 'str | Callable[[], Awaitable[str]] | None' = None, admin_api_key: 'str | None' = None, workload_identity: 'WorkloadIdentity | X509WorkloadIdentity | None' = None, azure_ad_token: 'str | None' = None, azure_ad_token_provider: 'AsyncAzureADTokenProvider | None' = None, organization: 'str | None' = None, project: 'str | None' = None, webhook_secret: 'str | None' = None, base_url: 'str | None' = None, websocket_base_url: 'str | httpx2.URL | None' = None, timeout: 'float | Timeout | None | NotGiven' = NOT_GIVEN, max_retries: 'int' = 2, default_headers: 'Mapping[str, str] | None' = None, default_query: 'Mapping[str, object] | None' = None, http_client: 'httpx2.AsyncClient | None' = None, _strict_response_validation: 'bool' = False, _enforce_credentials: 'bool' = True) -> 'None'"
+    }
+  },
+  "required_failures": [],
+  "summary": {
+    "required_total": 10,
+    "required_present": 10,
+    "open_total": 100,
+    "open_present": 83,
+    "open_missing_or_unavailable": [
+      "agent_framework.foundry:FoundryAgentSessionStore",
+      "agent_framework.foundry:FoundryCheckpointStore",
+      "agent_framework.foundry:FoundryFunctionApprovalStore",
+      "agent_framework.foundry:FoundryToolbox",
+      "agent_framework.foundry:InvocationsHostServer",
+      "agent_framework.foundry:ResponsesHostServer",
+      "agent_framework.foundry_hosting:ResponsesHostServer",
+      "agent_framework.foundry_hosting_responses:ResponsesHostServer",
+      "agent_framework.observability:setup_observability",
+      "agent_framework:AgentRunContext",
+      "agent_framework_a2a:A2AAgent",
+      "agent_framework_azure_ai_search:AzureAISearchContextProvider",
+      "agent_framework_foundry_hosting:ResponsesHostServer",
+      "agent_framework_purview:PurviewPolicyMiddleware",
+      "azure.ai.evaluation.red_team:RedTeam",
+      "mcp.client.streamable_http:streamablehttp_client",
+      "microsoft_agents.hosting.core:load_configuration_from_env"
+    ]
+  }
+}

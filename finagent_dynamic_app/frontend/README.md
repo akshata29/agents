@@ -27,24 +27,16 @@ React + TypeScript frontend for the dynamic planning workflow.
 npm install
 ```
 
-### Configure Backend URL
-
-Edit `.env` file:
-```
-VITE_API_URL=http://localhost:8000
-```
-
 ### Run Development Server
 
 ```powershell
-# Using the start script
-.\start.ps1
-
-# Or manually
-npm run dev
+cd ..
+pwsh .\dev.ps1
 ```
 
-Frontend will be available at: **http://localhost:5173**
+The launcher verifies the backend's per-launch identity before opening the
+local frontend. Do not start the local-cli frontend separately: it must share
+the launch identity and otherwise fails closed.
 
 ## Project Structure
 

@@ -1,0 +1,324 @@
+{
+  "generated_utc": "2026-12-16T21:10:36+00:00",
+  "mode": "legacy",
+  "profile": "base",
+  "python": "3.11.9",
+  "platform": "Windows-10-10.0.26300-SP0",
+  "venv": "E:\\Github\\Repos\\copilot-worktrees\\agent_foundation\\akshata29-automatic-parakeet\\.venv-legacy",
+  "distributions": {
+    "agent-framework": "not_installed",
+    "agent-framework-core": "1.0.0b251120",
+    "agent-framework-foundry": "not_installed",
+    "agent-framework-orchestrations": "not_installed",
+    "agent-framework-openai": "not_installed",
+    "agent-framework-azure-ai": "1.0.0b251120",
+    "agent-framework-a2a": "not_installed",
+    "agent-framework-declarative": "not_installed",
+    "agent-framework-purview": "not_installed",
+    "agent-framework-azure-ai-search": "not_installed",
+    "agent-framework-foundry-hosting": "not_installed",
+    "azure-ai-projects": "2.0.0b2",
+    "azure-ai-agents": "1.2.0b5",
+    "azure-ai-inference": "not_installed",
+    "azure-ai-evaluation": "1.13.7",
+    "azure-search-documents": "not_installed",
+    "azure-identity": "1.27.1",
+    "azure-core": "1.41.0",
+    "azure-cosmos": "4.17.1",
+    "azure-monitor-opentelemetry": "not_installed",
+    "azure-monitor-opentelemetry-exporter": "1.0.0b45",
+    "azure-core-tracing-opentelemetry": "not_installed",
+    "openai": "1.109.1",
+    "mcp": "1.22.0",
+    "pydantic": "2.14.4",
+    "httpx": "0.29.0",
+    "opentelemetry-api": "1.38.0",
+    "opentelemetry-sdk": "1.38.0",
+    "structlog": "26.1.0",
+    "a2a-sdk": "not_installed",
+    "microsoft-agents-hosting-core": "0.6.0",
+    "microsoft-agents-hosting-aiohttp": "0.6.0",
+    "microsoft-agents-authentication-msal": "not_installed",
+    "microsoft-agents-activity": "0.6.0",
+    "azure-cognitiveservices-speech": "1.53.1",
+    "pyrit": "0.8.1"
+  },
+  "required": {
+    "agent_framework:ChatAgent": {
+      "spec": "agent_framework:ChatAgent",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._agents",
+      "signature": "(chat_client: agent_framework._clients.ChatClientProtocol, instructions: str | None = None, *, id: str | None = None, name: str | None = None, description: str | None = None, chat_message_store_factory: collections.abc.Callable[[], agent_framework._threads.ChatMessageStoreProtocol] | None = None, context_providers: agent_framework._memory.ContextProvider | list[agent_framework._memory.ContextProvider] | agent_framework._memory.AggregateContextProvider | None = None, middleware: agent_framework._middleware.AgentMiddleware | collections.abc.Callable[[agent_framework._middleware.AgentRunContext, collections.abc.Callable[[agent_framework._middleware.AgentRunContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | agent_framework._middleware.FunctionMiddleware | collections.abc.Callable[[agent_framework._middleware.FunctionInvocationContext, collections.abc.Callable[[agent_framework._middleware.FunctionInvocationContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | agent_framework._middleware.ChatMiddleware | collections.abc.Callable[[agent_framework._middleware.ChatContext, collections.abc.Callable[[agent_framework._middleware.ChatContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | list[agent_framework._middleware.AgentMiddleware | collections.abc.Callable[[agent_framework._middleware.AgentRunContext, collections.abc.Callable[[agent_framework._middleware.AgentRunContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | agent_framework._middleware.FunctionMiddleware | collections.abc.Callable[[agent_framework._middleware.FunctionInvocationContext, collections.abc.Callable[[agent_framework._middleware.FunctionInvocationContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | agent_framework._middleware.ChatMiddleware | collections.abc.Callable[[agent_framework._middleware.ChatContext, collections.abc.Callable[[agent_framework._middleware.ChatContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]]] | None = None, allow_multiple_tool_calls: bool | None = None, conversation_id: str | None = None, frequency_penalty: float | None = None, logit_bias: dict[str | int, float] | None = None, max_tokens: int | None = None, metadata: dict[str, typing.Any] | None = None, model_id: str | None = None, presence_penalty: float | None = None, response_format: type[pydantic.main.BaseModel] | None = None, seed: int | None = None, stop: str | collections.abc.Sequence[str] | None = None, store: bool | None = None, temperature: float | None = None, tool_choice: Union[agent_framework._types.ToolMode, Literal['auto', 'required', 'none'], dict[str, Any], NoneType] = 'auto', tools: agent_framework._tools.ToolProtocol | collections.abc.Callable[..., typing.Any] | collections.abc.MutableMapping[str, typing.Any] | collections.abc.Sequence[agent_framework._tools.ToolProtocol | collections.abc.Callable[..., typing.Any] | collections.abc.MutableMapping[str, typing.Any]] | None = None, top_p: float | None = None, user: str | None = None, additional_chat_options: dict[str, typing.Any] | None = None, **kwargs: Any) -> None",
+      "doc_first_line": "A Chat Client Agent."
+    },
+    "agent_framework:ChatMessage": {
+      "spec": "agent_framework:ChatMessage",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(role: Union[agent_framework._types.Role, Literal['system', 'user', 'assistant', 'tool'], dict[str, Any]], *, text: str | None = None, contents: collections.abc.Sequence[agent_framework._types.TextContent | agent_framework._types.DataContent | agent_framework._types.TextReasoningContent | agent_framework._types.UriContent | agent_framework._types.FunctionCallContent | agent_framework._types.FunctionResultContent | agent_framework._types.ErrorContent | agent_framework._types.UsageContent | agent_framework._types.HostedFileContent | agent_framework._types.HostedVectorStoreContent | agent_framework._types.FunctionApprovalRequestContent | agent_framework._types.FunctionApprovalResponseContent | collections.abc.Mapping[str, typing.Any]] | None = None, author_name: str | None = None, message_id: str | None = None, additional_properties: collections.abc.MutableMapping[str, typing.Any] | None = None, raw_representation: typing.Any | None = None, **kwargs: Any) -> None",
+      "doc_first_line": "Represents a chat message."
+    },
+    "agent_framework:BaseAgent": {
+      "spec": "agent_framework:BaseAgent",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._agents",
+      "signature": "(*, id: str | None = None, name: str | None = None, description: str | None = None, context_providers: agent_framework._memory.ContextProvider | collections.abc.Sequence[agent_framework._memory.ContextProvider] | None = None, middleware: agent_framework._middleware.AgentMiddleware | collections.abc.Callable[[agent_framework._middleware.AgentRunContext, collections.abc.Callable[[agent_framework._middleware.AgentRunContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | agent_framework._middleware.FunctionMiddleware | collections.abc.Callable[[agent_framework._middleware.FunctionInvocationContext, collections.abc.Callable[[agent_framework._middleware.FunctionInvocationContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | agent_framework._middleware.ChatMiddleware | collections.abc.Callable[[agent_framework._middleware.ChatContext, collections.abc.Callable[[agent_framework._middleware.ChatContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | collections.abc.Sequence[agent_framework._middleware.AgentMiddleware | collections.abc.Callable[[agent_framework._middleware.AgentRunContext, collections.abc.Callable[[agent_framework._middleware.AgentRunContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | agent_framework._middleware.FunctionMiddleware | collections.abc.Callable[[agent_framework._middleware.FunctionInvocationContext, collections.abc.Callable[[agent_framework._middleware.FunctionInvocationContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]] | agent_framework._middleware.ChatMiddleware | collections.abc.Callable[[agent_framework._middleware.ChatContext, collections.abc.Callable[[agent_framework._middleware.ChatContext], collections.abc.Awaitable[None]]], collections.abc.Awaitable[None]]] | None = None, additional_properties: collections.abc.MutableMapping[str, typing.Any] | None = None, **kwargs: Any) -> None",
+      "doc_first_line": "Base class for all Agent Framework agents."
+    },
+    "agent_framework:Role": {
+      "spec": "agent_framework:Role",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(value: str) -> None",
+      "doc_first_line": "Describes the intended purpose of a message within a chat interaction."
+    },
+    "agent_framework:AgentRunResponse": {
+      "spec": "agent_framework:AgentRunResponse",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(*, messages: agent_framework._types.ChatMessage | list[agent_framework._types.ChatMessage] | collections.abc.MutableMapping[str, typing.Any] | list[collections.abc.MutableMapping[str, typing.Any]] | None = None, response_id: str | None = None, created_at: str | None = None, usage_details: agent_framework._types.UsageDetails | collections.abc.MutableMapping[str, typing.Any] | None = None, value: typing.Any | None = None, raw_representation: typing.Any | None = None, additional_properties: dict[str, typing.Any] | None = None, **kwargs: Any) -> None",
+      "doc_first_line": "Represents the response to an Agent run request."
+    },
+    "agent_framework:AgentThread": {
+      "spec": "agent_framework:AgentThread",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._threads",
+      "signature": "(*, service_thread_id: str | None = None, message_store: agent_framework._threads.ChatMessageStoreProtocol | None = None, context_provider: agent_framework._memory.AggregateContextProvider | None = None) -> None",
+      "doc_first_line": "The Agent thread class, this can represent both a locally managed thread or a thread managed by the service."
+    },
+    "agent_framework.azure:AzureAIClient": {
+      "spec": "agent_framework.azure:AzureAIClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_azure_ai._client",
+      "signature": "(*, project_client: azure.ai.projects.aio._patch.AIProjectClient | None = None, agent_name: str | None = None, agent_version: str | None = None, conversation_id: str | None = None, project_endpoint: str | None = None, model_deployment_name: str | None = None, async_credential: azure.core.credentials_async.AsyncTokenCredential | None = None, use_latest_version: bool | None = None, env_file_path: str | None = None, env_file_encoding: str | None = None, **kwargs: Any) -> None",
+      "doc_first_line": "Azure AI Agent client."
+    },
+    "agent_framework.azure:AzureAIAgentClient": {
+      "spec": "agent_framework.azure:AzureAIAgentClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework_azure_ai._chat_client",
+      "signature": "(*, agents_client: azure.ai.agents.aio._patch.AgentsClient | None = None, agent_id: str | None = None, agent_name: str | None = None, thread_id: str | None = None, project_endpoint: str | None = None, model_deployment_name: str | None = None, async_credential: azure.core.credentials_async.AsyncTokenCredential | None = None, should_cleanup_agent: bool = True, env_file_path: str | None = None, env_file_encoding: str | None = None, **kwargs: Any) -> None",
+      "doc_first_line": "Azure AI Agent Chat client."
+    },
+    "agent_framework.observability:get_tracer": {
+      "spec": "agent_framework.observability:get_tracer",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "(instrumenting_module_name: str = 'agent_framework', instrumenting_library_version: str = '0.0.0', schema_url: str | None = None, attributes: dict[str, typing.Any] | None = None) -> 'trace.Tracer'",
+      "doc_first_line": "Returns a Tracer for use by the given instrumentation library."
+    }
+  },
+  "open": {
+    "agent_framework:TextContent": {
+      "spec": "agent_framework:TextContent",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(text: str, *, additional_properties: dict[str, typing.Any] | None = None, raw_representation: typing.Any | None = None, annotations: collections.abc.Sequence[agent_framework._types.CitationAnnotation | collections.abc.MutableMapping[str, typing.Any]] | None = None, **kwargs: Any)",
+      "doc_first_line": "Represents text content in a chat."
+    },
+    "agent_framework:AgentRunResponseUpdate": {
+      "spec": "agent_framework:AgentRunResponseUpdate",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._types",
+      "signature": "(*, contents: collections.abc.Sequence[agent_framework._types.TextContent | agent_framework._types.DataContent | agent_framework._types.TextReasoningContent | agent_framework._types.UriContent | agent_framework._types.FunctionCallContent | agent_framework._types.FunctionResultContent | agent_framework._types.ErrorContent | agent_framework._types.UsageContent | agent_framework._types.HostedFileContent | agent_framework._types.HostedVectorStoreContent | agent_framework._types.FunctionApprovalRequestContent | agent_framework._types.FunctionApprovalResponseContent | collections.abc.MutableMapping[str, typing.Any]] | None = None, text: agent_framework._types.TextContent | str | None = None, role: agent_framework._types.Role | collections.abc.MutableMapping[str, typing.Any] | str | None = None, author_name: str | None = None, response_id: str | None = None, message_id: str | None = None, created_at: str | None = None, additional_properties: collections.abc.MutableMapping[str, typing.Any] | None = None, raw_representation: typing.Any | None = None, **kwargs: Any) -> None",
+      "doc_first_line": "Represents a single streaming response chunk from an Agent."
+    },
+    "agent_framework:AgentRunContext": {
+      "spec": "agent_framework:AgentRunContext",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(agent: 'AgentProtocol', messages: list[agent_framework._types.ChatMessage], thread: 'AgentThread | None' = None, is_streaming: bool = False, metadata: dict[str, typing.Any] | None = None, result: agent_framework._types.AgentRunResponse | collections.abc.AsyncIterable[agent_framework._types.AgentRunResponseUpdate] | None = None, terminate: bool = False, kwargs: dict[str, typing.Any] | None = None) -> None",
+      "doc_first_line": "Context object for agent middleware invocations."
+    },
+    "agent_framework:AgentMiddleware": {
+      "spec": "agent_framework:AgentMiddleware",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(/, *args, **kwargs)",
+      "doc_first_line": "Abstract base class for agent middleware that can intercept agent invocations."
+    },
+    "agent_framework:FunctionInvocationContext": {
+      "spec": "agent_framework:FunctionInvocationContext",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._middleware",
+      "signature": "(function: 'AIFunction[Any, Any]', arguments: 'BaseModel', metadata: dict[str, typing.Any] | None = None, result: Any = None, terminate: bool = False, kwargs: dict[str, typing.Any] | None = None) -> None",
+      "doc_first_line": "Context object for function middleware invocations."
+    },
+    "agent_framework:SequentialBuilder": {
+      "spec": "agent_framework:SequentialBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._sequential",
+      "signature": "() -> None",
+      "doc_first_line": "High-level builder for sequential agent/executor workflows with shared context."
+    },
+    "agent_framework:ConcurrentBuilder": {
+      "spec": "agent_framework:ConcurrentBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._concurrent",
+      "signature": "() -> None",
+      "doc_first_line": "High-level builder for concurrent agent workflows."
+    },
+    "agent_framework:MagenticBuilder": {
+      "spec": "agent_framework:MagenticBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._magentic",
+      "signature": "() -> None",
+      "doc_first_line": "Fluent builder for creating Magentic One multi-agent orchestration workflows."
+    },
+    "agent_framework:WorkflowBuilder": {
+      "spec": "agent_framework:WorkflowBuilder",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._workflow_builder",
+      "signature": "(max_iterations: int = 100, name: str | None = None, description: str | None = None)",
+      "doc_first_line": "A builder class for constructing workflows."
+    },
+    "agent_framework:WorkflowOutputEvent": {
+      "spec": "agent_framework:WorkflowOutputEvent",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework._workflows._events",
+      "signature": "(data: Any, source_executor_id: str)",
+      "doc_first_line": "Event triggered when a workflow executor yields output."
+    },
+    "agent_framework.azure:AzureOpenAIChatClient": {
+      "spec": "agent_framework.azure:AzureOpenAIChatClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "agent_framework.azure._chat_client",
+      "signature": "(*, api_key: str | None = None, deployment_name: str | None = None, endpoint: str | None = None, base_url: str | None = None, api_version: str | None = None, ad_token: str | None = None, ad_token_provider: Optional[Callable[[], ForwardRef('str | Awaitable[str]')]] = None, token_endpoint: str | None = None, credential: azure.core.credentials.TokenCredential | None = None, default_headers: collections.abc.Mapping[str, str] | None = None, async_client: openai.lib.azure.AsyncAzureOpenAI | None = None, env_file_path: str | None = None, env_file_encoding: str | None = None, instruction_role: str | None = None, **kwargs: Any) -> None",
+      "doc_first_line": "Azure OpenAI Chat completion class."
+    },
+    "agent_framework.observability:setup_observability": {
+      "spec": "agent_framework.observability:setup_observability",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "agent_framework.observability",
+      "signature": "(enable_sensitive_data: bool | None = None, otlp_endpoint: str | list[str] | None = None, applicationinsights_connection_string: str | list[str] | None = None, credential: 'TokenCredential | None' = None, exporters: list['LogExporter | SpanExporter | MetricExporter'] | None = None, vs_code_extension_port: int | None = None) -> None",
+      "doc_first_line": "Setup observability for the application with OpenTelemetry."
+    },
+    "agent_framework.observability:configure_otel_providers": {
+      "spec": "agent_framework.observability:configure_otel_providers",
+      "status": "missing",
+      "error": "module 'agent_framework.observability' has no attribute 'configure_otel_providers'"
+    },
+    "openai:AsyncAzureOpenAI": {
+      "spec": "openai:AsyncAzureOpenAI",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "openai.lib.azure",
+      "signature": "(*, azure_endpoint: 'str | None' = None, azure_deployment: 'str | None' = None, api_version: 'str | None' = None, api_key: 'str | Callable[[], Awaitable[str]] | None' = None, azure_ad_token: 'str | None' = None, azure_ad_token_provider: 'AsyncAzureADTokenProvider | None' = None, organization: 'str | None' = None, project: 'str | None' = None, webhook_secret: 'str | None' = None, base_url: 'str | None' = None, websocket_base_url: 'str | httpx.URL | None' = None, timeout: 'float | Timeout | None | NotGiven' = NOT_GIVEN, max_retries: 'int' = 2, default_headers: 'Mapping[str, str] | None' = None, default_query: 'Mapping[str, object] | None' = None, http_client: 'httpx.AsyncClient | None' = None, _strict_response_validation: 'bool' = False) -> 'None'",
+      "doc_first_line": "Abstract base class for generic types."
+    },
+    "azure.ai.projects:AIProjectClient": {
+      "spec": "azure.ai.projects:AIProjectClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.projects._patch",
+      "signature": "(endpoint: str, credential: azure.core.credentials.TokenCredential, **kwargs: Any) -> None",
+      "doc_first_line": "AIProjectClient."
+    },
+    "azure.ai.projects.aio:AIProjectClient": {
+      "spec": "azure.ai.projects.aio:AIProjectClient",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.projects.aio._patch",
+      "signature": "(endpoint: str, credential: azure.core.credentials_async.AsyncTokenCredential, **kwargs: Any) -> None",
+      "doc_first_line": "AIProjectClient."
+    },
+    "azure.ai.evaluation:evaluate": {
+      "spec": "azure.ai.evaluation:evaluate",
+      "status": "present",
+      "kind": "function",
+      "defined_in": "azure.ai.evaluation._evaluate._evaluate",
+      "signature": "(*, data: Union[str, os.PathLike], evaluators: Dict[str, Union[Callable, azure.ai.evaluation._aoai.aoai_grader.AzureOpenAIGrader]], evaluation_name: Optional[str] = None, target: Optional[Callable] = None, evaluator_config: Optional[Dict[str, azure.ai.evaluation._model_configurations.EvaluatorConfig]] = None, azure_ai_project: Union[str, azure.ai.evaluation._model_configurations.AzureAIProject, NoneType] = None, output_path: Union[str, os.PathLike, NoneType] = None, fail_on_evaluator_errors: bool = False, tags: Optional[Dict[str, str]] = None, **kwargs) -> azure.ai.evaluation._model_configurations.EvaluationResult",
+      "doc_first_line": "Evaluates target or data with built-in or custom evaluators. If both target and data are provided,"
+    },
+    "azure.ai.evaluation.red_team:RedTeam": {
+      "spec": "azure.ai.evaluation.red_team:RedTeam",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "azure.ai.evaluation.red_team._red_team",
+      "signature": "(azure_ai_project: Union[dict, str], credential, *, risk_categories: Optional[List[azure.ai.evaluation.red_team._attack_objective_generator.RiskCategory]] = None, num_objectives: int = 10, application_scenario: Optional[str] = None, custom_attack_seed_prompts: Optional[str] = None, language: azure.ai.evaluation.red_team._attack_objective_generator.SupportedLanguages = <SupportedLanguages.English: 'en'>, output_dir='.', attack_success_thresholds: Optional[Dict[azure.ai.evaluation.red_team._attack_objective_generator.RiskCategory, int]] = None)",
+      "doc_first_line": ".. note::    This is an experimental class, and may change at any time. Please see https://aka.ms/azuremlexperimental for more information."
+    },
+    "microsoft_agents.hosting.core:AgentApplication": {
+      "spec": "microsoft_agents.hosting.core:AgentApplication",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.core.app.agent_application",
+      "signature": "(options: 'Optional[ApplicationOptions]' = None, *, connection_manager: 'Optional[Connections]' = None, authorization: 'Optional[Authorization]' = None, **kwargs) -> 'None'",
+      "doc_first_line": "AgentApplication class for routing and processing incoming requests."
+    },
+    "microsoft_agents.hosting.aiohttp:CloudAdapter": {
+      "spec": "microsoft_agents.hosting.aiohttp:CloudAdapter",
+      "status": "present",
+      "kind": "class",
+      "defined_in": "microsoft_agents.hosting.aiohttp.cloud_adapter",
+      "signature": "(*, connection_manager: microsoft_agents.hosting.core.authorization.connections.Connections = None, channel_service_client_factory: microsoft_agents.hosting.core.channel_service_client_factory_base.ChannelServiceClientFactoryBase = None)",
+      "doc_first_line": "Helper class that provides a standard way to create an ABC using"
+    }
+  },
+  "probes": {
+    "openai_params": {
+      "status": "present",
+      "openai_version": "1.109.1",
+      "chat_completions_create_params": {
+        "max_tokens": true,
+        "max_completion_tokens": true,
+        "reasoning_effort": true,
+        "verbosity": true,
+        "temperature": true,
+        "top_p": true,
+        "tools": true,
+        "response_format": true,
+        "prompt_cache_key": true,
+        "service_tier": true
+      },
+      "responses_create_params": {
+        "max_output_tokens": true,
+        "reasoning": true,
+        "text": true,
+        "temperature": true,
+        "previous_response_id": true,
+        "conversation": true,
+        "tools": true
+      },
+      "azure_openai_init": "(self, *, azure_endpoint: 'str | None' = None, azure_deployment: 'str | None' = None, api_version: 'str | None' = None, api_key: 'str | Callable[[], Awaitable[str]] | None' = None, azure_ad_token: 'str | None' = None, azure_ad_token_provider: 'AsyncAzureADTokenProvider | None' = None, organization: 'str | None' = None, project: 'str | None' = None, webhook_secret: 'str | None' = None, base_url: 'str | None' = None, websocket_base_url: 'str | httpx.URL | None' = None, timeout: 'float | Timeout | None | NotGiven' = NOT_GIVEN, max_retries: 'int' = 2, default_headers: 'Mapping[str, str] | None' = None, default_query: 'Mapping[str, object] | None' = None, http_client: 'httpx.AsyncClient | None' = None, _strict_response_validation: 'bool' = False) -> 'None'"
+    },
+    "observability_legacy": {
+      "status": "present",
+      "mentions": {
+        "setup_observability": true,
+        "configure_otel_providers": false
+      }
+    }
+  },
+  "required_failures": [],
+  "summary": {
+    "required_total": 9,
+    "required_present": 9,
+    "open_total": 20,
+    "open_present": 19,
+    "open_missing_or_unavailable": [
+      "agent_framework.observability:configure_otel_providers"
+    ]
+  }
+}

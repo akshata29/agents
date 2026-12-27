@@ -1,0 +1,79 @@
+name: ci
+
+# Zero-secret CI (P00-T02). Uses only the default read-only GITHUB_TOKEN; no repository
+# secrets are referenced anywhere in this file (scripts/verify_secrets.ps1 enforces that).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-scan:
+    name: ruff + secret scan + legacy symbol inventory
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ruff
+        run: python -m pip install "ruff>=0.7"
+      - name: Ruff (syntax and correctness rules)
+        run: ruff check scripts accelerator_common finagent_dynamic_app/m365 finagent_dynamic_app/backend/app/evaluation advisor_productivity_app/backend/app/agents/speech_transcription_agent.py
+      - name: Python syntax check (compileall)
+        run: python -m compileall -q scripts accelerator_common/src finagent_dynamic_app/m365 finagent_dynamic_app/backend/app advisor_productivity_app/backend/app deep_research_app/backend/app patterns/backend
+      - name: Secret scan
+        shell: pwsh
+        run: ./scripts/verify_secrets.ps1
+      - name: Legacy symbol inventory (informational)
+        shell: pwsh
+        run: ./scripts/verify_legacy_symbols.ps1
+
+  maf128:
+    name: maf128 resolver, pre-release check, surface probe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Create .venv-maf128 and install accelerator_common
+        run: |
+          python -m venv .venv-maf128
+          .venv-maf128/bin/python -m pip install --upgrade pip
+          .venv-maf128/bin/python -m pip install -c constraints-maf128.txt -e './accelerator_common[dev,eval,foundry-iq,otlp]' fastapi
+      - name: pip check
+        run: .venv-maf128/bin/python -m pip check
+      - name: No unexpected pre-release packages
+        run: .venv-maf128/bin/python scripts/check_prerelease.py --allow azure-core-tracing-opentelemetry==1.0.0b13
+      - name: Verify MAF surface
+        run: .venv-maf128/bin/python scripts/verify_maf_surface.py --out "$RUNNER_TEMP/verified-surface.json"
+      - name: pytest (scripts and accelerator_common)
+        run: .venv-maf128/bin/python -m pytest scripts/tests accelerator_common/tests -q
+
+  app-tests:
+    name: ${{ matrix.app }} backend tests (GA Agent Framework)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [finagent_dynamic_app, advisor_productivity_app]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend and test dependencies
+        working-directory: ${{ matrix.app }}/backend
+        run: |
+          python -m pip install -r requirements.txt -c ../../constraints-maf128.txt 'pytest>=8.3,<9' 'pytest-asyncio>=0.24'
+      - name: Run backend tests
+        working-directory: ${{ matrix.app }}/backend
+        run: python -m pytest tests -q --asyncio-mode=auto

@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:local": "vite --mode local-cli",
     "build": "tsc && vite build",
+    "test:unit": "node --test local-cli-auth.test.mjs vite-auth.integration.test.mjs launcher-security.test.mjs markdown.test.mjs plan-freshness.test.mjs summary-output.test.mjs chat-injection.test.mjs",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview"
   },
@@ -14,6 +16,7 @@
     "axios": "^1.7.7",
     "clsx": "^2.1.1",
     "date-fns": "^4.1.0",
+    "dompurify": "3.5.1",
     "lucide-react": "^0.451.0",
     "marked": "^16.3.0",
     "@azure/web-pubsub-client": "^1.0.3",
@@ -31,6 +34,7 @@
     "eslint": "^8.57.1",
     "eslint-plugin-react-hooks": "^4.6.2",
     "eslint-plugin-react-refresh": "^0.4.12",
+    "jsdom": "26.1.0",
     "postcss": "^8.4.47",
     "tailwindcss": "^3.4.14",
     "typescript": "^5.6.2",

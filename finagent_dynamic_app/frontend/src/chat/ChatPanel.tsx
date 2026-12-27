@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
 import { Loader2, Play, X } from 'lucide-react';
-import { apiClient, ChatConfirmRequest, ChatObjectiveResponse } from '../lib/api';
+import { apiClient, apiErrorMessage, ChatConfirmRequest, ChatObjectiveResponse } from '../lib/api';
 import { PlanPreview } from './PlanPreview';
 import { RunStream } from './RunStream';
-import type { ChatRunResult } from './chatTypes';
+import type { ChatInjectionOutcome, ChatRunResult } from './chatTypes';
 import { RunSummary } from './RunSummary';
 
 interface ChatPanelProps {
@@ -37,8 +37,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       setPlanPayload(payload);
       setView('planPreview');
     } catch (err) {
-      console.error('Failed to create chat plan', err);
-      setError('Unable to start chat session. Please try again.');
+      setError(apiErrorMessage(err, 'Unable to start chat session. Check service access and try again.'));
       setView('error');
     } finally {
       setSubmitting(false);
@@ -49,7 +48,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
     action: 'modify' | 'continue',
     patches?: ChatConfirmRequest['steps']
   ) => {
-    if (!planPayload) return;
+    if (!planPayload) return false;
     setSubmitting(true);
     setError(null);
 
@@ -59,6 +58,14 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
         session_id: planPayload.session_id,
         action,
         steps: patches,
+        // Continue = the user explicitly approves the steps currently shown in the plan.
+        approved_step_ids:
+          action === 'continue' ? planPayload.plan.steps.map(s => s.id) : undefined,
+        approval_hashes:
+          action === 'continue'
+            ? Object.fromEntries(planPayload.plan.steps.map(step => [step.id, step.approval_hash]))
+            : undefined,
+        plan_approval_hash: action === 'continue' ? planPayload.plan.plan_approval_hash : undefined,
       });
       setPlanPayload(prev =>
         prev
@@ -72,22 +79,23 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       if (action === 'continue') {
         setView('running');
       }
+      return true;
     } catch (err) {
-      console.error('Failed to confirm plan', err);
-      setError('Unable to confirm plan. Please retry.');
+      setError(apiErrorMessage(err, 'Unable to confirm plan. Please retry.'));
+      return false;
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleInjectTask = async (taskDescription: string) => {
+  const handleInjectTask = async (taskDescription: string): Promise<ChatInjectionOutcome> => {
     if (!planPayload) {
-      return;
+      return { status: 'rejected', action: 'error', message: 'The current plan is unavailable.' };
     }
     setInjecting(true);
     try {
       const currentPlan = planPayload.plan;
-      await apiClient.injectTask({
+      const result = await apiClient.injectTask({
         session_id: currentPlan.session_id,
         plan_id: currentPlan.id,
         task_request: taskDescription,
@@ -101,11 +109,33 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
         })),
       });
 
-      const refreshedPlan = await apiClient.getPlan(currentPlan.session_id, currentPlan.id);
+      if (!result.success || result.action !== 'added') {
+        return {
+          status: 'rejected',
+          action: result.action,
+          message: result.message || 'The task was not added. Please review the request.',
+        };
+      }
+      const ids = result.new_step_ids?.length ? result.new_step_ids : result.new_step_id ? [result.new_step_id] : [];
+      const existing = new Set(currentPlan.steps.map(step => step.id));
+      if (!ids.length || new Set(ids).size !== ids.length || ids.some(id => !id || existing.has(id)) ||
+          (result.new_step_id && !ids.includes(result.new_step_id))) {
+        return { status: 'unconfirmed', message: 'Could not confirm the added task. Refresh the plan before retrying.' };
+      }
+      let refreshedPlan;
+      try {
+        refreshedPlan = await apiClient.getPlan(currentPlan.session_id, currentPlan.id);
+      } catch {
+        return { status: 'unconfirmed', message: 'Could not confirm the added task. Refresh the plan before retrying.' };
+      }
+      if (
+        refreshedPlan.id !== currentPlan.id || refreshedPlan.session_id !== currentPlan.session_id ||
+        ids.some(id => !refreshedPlan.steps.some(step => step.id === id))
+      ) {
+        return { status: 'unconfirmed', message: 'Could not confirm the added task. Refresh the plan before retrying.' };
+      }
       setPlanPayload(prev => (prev ? { ...prev, plan: refreshedPlan } : prev));
-    } catch (err) {
-      console.error('Failed to inject task into plan', err);
-      throw err;
+      return { status: 'confirmed', message: 'Task added to the plan. Regenerated steps are displayed above.' };
     } finally {
       setInjecting(false);
     }
@@ -121,6 +151,9 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       </div>
 
       <div className="max-h-[70vh] overflow-y-auto">
+        {view === 'planPreview' && error && (
+          <p role="alert" className="px-4 pt-4 text-sm text-red-400">{error}</p>
+        )}
         {view === 'idle' && (
           <div className="space-y-4 px-4 py-5">
             <div>
@@ -187,6 +220,9 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
         {view === 'error' && error && (
           <div className="px-4 py-6 text-sm text-red-400">
             <p>{error}</p>
+            <button type="button" className="mt-3 underline" onClick={() => setView('idle')}>
+              Return to objective
+            </button>
           </div>
         )}
       </div>

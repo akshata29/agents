@@ -1,372 +1,211 @@
 """
 Document Intelligence Service for Deep Research Application
 
-Processes uploaded documents (PDF, DOCX, TXT) and extracts content as markdown.
-Uses Azure Document Intelligence for PDF and DOCX, simple text extraction for TXT.
+Processes uploaded documents (PDF, DOCX, TXT) and extracts their content as markdown.
+
+* PDF  - Azure AI Document Intelligence ``prebuilt-layout`` with markdown output.
+* DOCX - python-docx (text, headings and tables).
+* TXT  - UTF-8 decoding.
+
+Authentication is keyless (Microsoft Entra ID / managed identity through the shared
+``accelerator_common`` credential). There is no API key, no SAS token and no temporary file on local disk:
+the caller (``FileHandler``) downloads the original from Blob Storage with the same keyless identity and passes
+the *bytes* in, so this service has no storage dependency at all. Entra authentication needs a
+custom-subdomain Document Intelligence endpoint (``https://<name>.cognitiveservices.azure.com``).
+
+Nothing user-supplied (file names, document text) is logged: only ids, sizes, counts and error types.
 """
 
-import aiofiles
-import structlog
-from pathlib import Path
-from typing import Dict, Any, Optional
-from datetime import datetime, timedelta
-from urllib.parse import urlparse
-from azure.ai.documentintelligence import DocumentIntelligenceClient
-from azure.ai.documentintelligence.models import DocumentContentFormat
-from azure.core.credentials import AzureKeyCredential
-from azure.storage.blob.aio import BlobServiceClient
-from azure.storage.blob import BlobSasPermissions, generate_blob_sas
-from azure.identity.aio import ClientSecretCredential
-import aiohttp
-from docx import Document as DocxDocument
-import tempfile
+import asyncio
+import io
+from typing import Any, Dict, Optional
 
-from ..models.file_models import FileType, FileMetadata
+import structlog
+from azure.ai.documentintelligence.aio import DocumentIntelligenceClient
+from azure.ai.documentintelligence.models import DocumentContentFormat
+from docx import Document as DocxDocument
+
+from accelerator_common.identity.credentials import build_async_credential, require_keyless_credential
+
+from ..models.file_models import FileMetadata, FileType
 
 logger = structlog.get_logger(__name__)
 
 
+def _docx_to_markdown(content: bytes) -> Dict[str, Any]:
+    """Blocking python-docx conversion (run in a worker thread)."""
+    doc = DocxDocument(io.BytesIO(content))
+
+    markdown_lines = []
+    word_count = 0
+    heading_count = 0
+
+    for paragraph in doc.paragraphs:
+        text = paragraph.text.strip()
+        style_name = paragraph.style.name if paragraph.style is not None and paragraph.style.name else ""
+        is_heading = style_name.startswith("Heading")
+        if is_heading:
+            heading_count += 1
+        if not text:
+            continue
+        if is_heading:
+            # "Heading 2" -> "##"; anything without a trailing number is treated as level 1.
+            try:
+                level = int(style_name.split()[-1])
+            except ValueError:
+                level = 1
+            level = min(max(level, 1), 6)
+            markdown_lines.append(f"{'#' * level} {text}\n")
+        else:
+            markdown_lines.append(f"{text}\n")
+        word_count += len(text.split())
+
+    table_count = len(doc.tables)
+    if table_count > 0:
+        markdown_lines.append("\n## Tables\n")
+        for index, table in enumerate(doc.tables):
+            markdown_lines.append(f"\n### Table {index + 1}\n")
+            for row in table.rows:
+                cells = [cell.text.strip() for cell in row.cells]
+                markdown_lines.append("| " + " | ".join(cells) + " |\n")
+
+    return {
+        "markdown_content": "\n".join(markdown_lines),
+        "metadata": {
+            "paragraph_count": len(doc.paragraphs),
+            "word_count": word_count,
+            "table_count": table_count,
+            "section_count": heading_count,
+        },
+    }
+
+
 class DocumentIntelligenceService:
-    """
-    Service for extracting content from documents using Azure Document Intelligence.
-    
-    Supports:
-    - PDF: Azure Document Intelligence with markdown output
-    - DOCX: python-docx for text extraction
-    - TXT: Direct text reading
-    """
-    
+    """Extract markdown from PDF (Document Intelligence), DOCX (python-docx) and TXT documents."""
+
     def __init__(
         self,
         endpoint: str,
-        key: str,
-        azure_tenant_id: str = None,
-        azure_client_id: str = None,
-        azure_client_secret: str = None,
-        azure_blob_storage_name: str = None
-    ):
-        """Initialize Document Intelligence service."""
-        self.endpoint = endpoint
-        self.key = key
-        
-        # Store Azure credentials for SAS token generation
-        self.azure_tenant_id = azure_tenant_id
-        self.azure_client_id = azure_client_id
-        self.azure_client_secret = azure_client_secret
-        self.azure_blob_storage_name = azure_blob_storage_name
-        
-        # Create Document Intelligence client
-        self.client = DocumentIntelligenceClient(
-            endpoint=endpoint,
-            credential=AzureKeyCredential(key)
-        )
-        
-        logger.info("Document Intelligence service initialized")
-    
-    async def process_document(
-        self,
-        file_metadata: FileMetadata
-    ) -> Dict[str, Any]:
+        *,
+        azure_client_id: Optional[str] = None,
+        credential: Any = None,
+        client: Any = None,
+    ) -> None:
         """
-        Process a document and extract content as markdown.
-        
         Args:
-            file_metadata: File metadata containing file type and blob URL
-            
+            endpoint: Document Intelligence endpoint (custom subdomain, required for Entra auth).
+            azure_client_id: Client id of a user-assigned managed identity (optional).
+            credential: An Entra async token credential (optional; the shared default credential otherwise).
+            client: An already built Document Intelligence client (tests); never combined with ``credential``.
+        """
+        self.endpoint = endpoint
+        self._credential: Any = None
+        self._owns_credential = False
+        if client is None:
+            if not endpoint:
+                raise ValueError("A Document Intelligence endpoint is required")
+            if credential is None:
+                credential = build_async_credential(client_id=azure_client_id)
+                self._owns_credential = True
+            self._credential = require_keyless_credential(credential, component="DocumentIntelligenceService")
+            client = DocumentIntelligenceClient(endpoint=endpoint, credential=self._credential)
+        self.client = client
+        logger.info("Document Intelligence service initialized")
+
+    async def close(self) -> None:
+        """Close the Document Intelligence client and, when owned, the credential."""
+        try:
+            await self.client.close()
+        finally:
+            if self._owns_credential and self._credential is not None:
+                await self._credential.close()
+                self._credential = None
+
+    async def process_document(self, file_metadata: FileMetadata, content: bytes) -> Dict[str, Any]:
+        """
+        Extract the content of a document as markdown.
+
+        Args:
+            file_metadata: Metadata of the document (the file type selects the extractor).
+            content: The original document bytes.
+
         Returns:
-            Dictionary with markdown_content and metadata
+            ``{"markdown_content": str, "metadata": {...}}``
         """
         logger.info(
             "Processing document",
             file_id=file_metadata.id,
-            file_type=file_metadata.file_type,
-            filename=file_metadata.filename
+            file_type=file_metadata.file_type.value,
+            size_bytes=len(content),
         )
-        
+
         try:
             if file_metadata.file_type == FileType.PDF:
-                return await self._process_pdf(file_metadata)
-            elif file_metadata.file_type == FileType.DOCX:
-                return await self._process_docx(file_metadata)
-            elif file_metadata.file_type == FileType.TXT:
-                return await self._process_txt(file_metadata)
-            else:
-                raise ValueError(f"Unsupported file type: {file_metadata.file_type}")
-                
-        except Exception as e:
-            logger.error(
-                "Failed to process document",
-                error=str(e),
-                file_id=file_metadata.id
-            )
+                return await self._process_pdf(file_metadata, content)
+            if file_metadata.file_type == FileType.DOCX:
+                return await self._process_docx(file_metadata, content)
+            if file_metadata.file_type == FileType.TXT:
+                return await self._process_txt(file_metadata, content)
+            raise ValueError(f"Unsupported file type: {file_metadata.file_type}")
+        except Exception as exc:
+            logger.error("Failed to process document", file_id=file_metadata.id, error_type=type(exc).__name__)
             raise
-    
-    async def _process_pdf(self, file_metadata: FileMetadata) -> Dict[str, Any]:
-        """
-        Process PDF using Azure Document Intelligence.
-        
-        Args:
-            file_metadata: File metadata
-            
-        Returns:
-            Dictionary with markdown content and metadata
-        """
+
+    async def _process_pdf(self, file_metadata: FileMetadata, content: bytes) -> Dict[str, Any]:
+        """PDF through Azure Document Intelligence (layout model, markdown output)."""
         logger.info("Processing PDF with Document Intelligence", file_id=file_metadata.id)
-        
-        try:
-            # Check if file_path is a blob URL that needs a SAS token
-            if file_metadata.file_path.startswith("https://") and self.azure_blob_storage_name:
-                # Generate SAS token for the blob
-                blob_url_with_sas = await self._generate_sas_url(file_metadata.file_path)
-                
-                # Create analyze request with SAS-enabled URL
-                analyze_request = {
-                    "urlSource": blob_url_with_sas
-                }
-                
-                logger.info("Analyzing PDF from blob URL with SAS token", file_id=file_metadata.id)
-            else:
-                # Use URL directly (for non-blob URLs or if SAS not configured)
-                analyze_request = {
-                    "urlSource": file_metadata.file_path
-                }
-                
-                logger.info("Analyzing PDF from URL", file_id=file_metadata.id)
-            
-            # Use Document Intelligence with markdown output format
-            poller = self.client.begin_analyze_document(
-                model_id="prebuilt-layout",
-                body=analyze_request,
-                output_content_format=DocumentContentFormat.MARKDOWN
-            )
-            
-            result = poller.result()
-            
-            # Extract markdown content
-            markdown_content = result.content or ""
-            
-            # Extract metadata
-            metadata = {
-                "page_count": len(result.pages) if result.pages else 0,
-                "word_count": len(markdown_content.split()),
-                "has_tables": bool(result.tables),
-                "table_count": len(result.tables) if result.tables else 0,
-                "has_figures": bool(result.figures),
-                "figure_count": len(result.figures) if result.figures else 0
-            }
-            
-            logger.info(
-                "PDF processing completed",
-                file_id=file_metadata.id,
-                page_count=metadata["page_count"],
-                word_count=metadata["word_count"]
-            )
-            
-            return {
-                "markdown_content": markdown_content,
-                "metadata": metadata
-            }
-            
-        except Exception as e:
-            logger.error("PDF processing failed", error=str(e), file_id=file_metadata.id)
-            raise
-    
-    async def _generate_sas_url(self, blob_url: str) -> str:
-        """
-        Generate a SAS token for a blob URL.
-        
-        Args:
-            blob_url: The blob URL
-            
-        Returns:
-            Blob URL with SAS token appended
-        """
-        try:
-            # Parse the blob URL
-            parsed_url = urlparse(blob_url)
-            path_parts = parsed_url.path.lstrip('/').split('/', 1)
-            container_name = path_parts[0]
-            blob_name = path_parts[1] if len(path_parts) > 1 else ""
-            
-            # Create credential
-            credential = ClientSecretCredential(
-                tenant_id=self.azure_tenant_id,
-                client_id=self.azure_client_id,
-                client_secret=self.azure_client_secret
-            )
-            
-            # Create blob service client
-            storage_account_url = f"https://{self.azure_blob_storage_name}.blob.core.windows.net"
-            
-            async with BlobServiceClient(
-                account_url=storage_account_url,
-                credential=credential
-            ) as blob_service_client:
-                # Get user delegation key
-                start_time = datetime.utcnow()
-                expiry_time = start_time + timedelta(hours=1)
-                
-                user_delegation_key = await blob_service_client.get_user_delegation_key(
-                    key_start_time=start_time,
-                    key_expiry_time=expiry_time
-                )
-                
-                # Generate SAS token
-                sas_token = generate_blob_sas(
-                    account_name=self.azure_blob_storage_name,
-                    container_name=container_name,
-                    blob_name=blob_name,
-                    user_delegation_key=user_delegation_key,
-                    permission=BlobSasPermissions(read=True),
-                    expiry=expiry_time
-                )
-                
-                blob_url_with_sas = f"{blob_url}?{sas_token}"
-                logger.info("Generated SAS token for blob", blob_name=blob_name)
-                return blob_url_with_sas
-                
-        except Exception as e:
-            logger.error("Failed to generate SAS token", error=str(e))
-            raise
-    
-    async def _process_docx(self, file_metadata: FileMetadata) -> Dict[str, Any]:
-        """
-        Process DOCX file using python-docx.
-        
-        Args:
-            file_metadata: File metadata
-            
-        Returns:
-            Dictionary with markdown content and metadata
-        """
+
+        poller = await self.client.begin_analyze_document(
+            "prebuilt-layout",
+            io.BytesIO(content),
+            content_type="application/octet-stream",
+            output_content_format=DocumentContentFormat.MARKDOWN,
+        )
+        result = await poller.result()
+
+        markdown_content = result.content or ""
+        metadata = {
+            "page_count": len(result.pages) if result.pages else 0,
+            "word_count": len(markdown_content.split()),
+            "has_tables": bool(result.tables),
+            "table_count": len(result.tables) if result.tables else 0,
+            "has_figures": bool(result.figures),
+            "figure_count": len(result.figures) if result.figures else 0,
+        }
+
+        logger.info(
+            "PDF processing completed",
+            file_id=file_metadata.id,
+            page_count=metadata["page_count"],
+            word_count=metadata["word_count"],
+        )
+        return {"markdown_content": markdown_content, "metadata": metadata}
+
+    async def _process_docx(self, file_metadata: FileMetadata, content: bytes) -> Dict[str, Any]:
+        """DOCX through python-docx, in memory (no temporary file)."""
         logger.info("Processing DOCX file", file_id=file_metadata.id)
-        
-        try:
-            # Download file from blob storage
-            async with aiohttp.ClientSession() as session:
-                async with session.get(file_metadata.file_path) as response:
-                    if response.status != 200:
-                        raise Exception(f"Failed to download file: {response.status}")
-                    
-                    content = await response.read()
-            
-            # Save to temporary file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".docx") as tmp_file:
-                tmp_file.write(content)
-                tmp_path = tmp_file.name
-            
-            try:
-                # Extract text using python-docx
-                doc = DocxDocument(tmp_path)
-                
-                # Extract paragraphs and build markdown
-                markdown_lines = []
-                word_count = 0
-                
-                for paragraph in doc.paragraphs:
-                    text = paragraph.text.strip()
-                    if text:
-                        # Simple markdown formatting based on style
-                        if paragraph.style.name.startswith('Heading'):
-                            # Convert heading styles to markdown headers
-                            level = 1
-                            if 'Heading' in paragraph.style.name:
-                                try:
-                                    level = int(paragraph.style.name.split()[-1])
-                                except:
-                                    level = 1
-                            markdown_lines.append(f"{'#' * level} {text}\n")
-                        else:
-                            markdown_lines.append(f"{text}\n")
-                        
-                        word_count += len(text.split())
-                
-                # Extract tables
-                table_count = len(doc.tables)
-                if table_count > 0:
-                    markdown_lines.append("\n## Tables\n")
-                    for i, table in enumerate(doc.tables):
-                        markdown_lines.append(f"\n### Table {i + 1}\n")
-                        for row in table.rows:
-                            cells = [cell.text.strip() for cell in row.cells]
-                            markdown_lines.append("| " + " | ".join(cells) + " |\n")
-                
-                markdown_content = "\n".join(markdown_lines)
-                
-                # Metadata
-                metadata = {
-                    "paragraph_count": len(doc.paragraphs),
-                    "word_count": word_count,
-                    "table_count": table_count,
-                    "section_count": len([p for p in doc.paragraphs if p.style.name.startswith('Heading')])
-                }
-                
-                logger.info(
-                    "DOCX processing completed",
-                    file_id=file_metadata.id,
-                    word_count=word_count,
-                    table_count=table_count
-                )
-                
-                return {
-                    "markdown_content": markdown_content,
-                    "metadata": metadata
-                }
-                
-            finally:
-                # Clean up temp file
-                Path(tmp_path).unlink(missing_ok=True)
-                
-        except Exception as e:
-            logger.error("DOCX processing failed", error=str(e), file_id=file_metadata.id)
-            raise
-    
-    async def _process_txt(self, file_metadata: FileMetadata) -> Dict[str, Any]:
-        """
-        Process plain text file.
-        
-        Args:
-            file_metadata: File metadata
-            
-        Returns:
-            Dictionary with markdown content and metadata
-        """
+
+        result = await asyncio.to_thread(_docx_to_markdown, content)
+
+        logger.info(
+            "DOCX processing completed",
+            file_id=file_metadata.id,
+            word_count=result["metadata"]["word_count"],
+            table_count=result["metadata"]["table_count"],
+        )
+        return result
+
+    async def _process_txt(self, file_metadata: FileMetadata, content: bytes) -> Dict[str, Any]:
+        """Plain text / markdown: decoded as UTF-8 (a leading BOM is dropped; undecodable bytes are replaced)."""
         logger.info("Processing text file", file_id=file_metadata.id)
-        
-        try:
-            # Download file from blob storage
-            async with aiohttp.ClientSession() as session:
-                async with session.get(file_metadata.file_path) as response:
-                    if response.status != 200:
-                        raise Exception(f"Failed to download file: {response.status}")
-                    
-                    content = await response.text()
-            
-            # For text files, content is already plain text
-            # Just wrap it in markdown code blocks for better formatting
-            markdown_content = content
-            
-            # Calculate metadata
-            lines = content.split('\n')
-            words = content.split()
-            
-            metadata = {
-                "line_count": len(lines),
-                "word_count": len(words),
-                "char_count": len(content)
-            }
-            
-            logger.info(
-                "Text file processing completed",
-                file_id=file_metadata.id,
-                word_count=len(words)
-            )
-            
-            return {
-                "markdown_content": markdown_content,
-                "metadata": metadata
-            }
-            
-        except Exception as e:
-            logger.error("Text processing failed", error=str(e), file_id=file_metadata.id)
-            raise
+
+        text = content.decode("utf-8-sig", errors="replace")
+        words = text.split()
+        metadata = {
+            "line_count": len(text.split("\n")),
+            "word_count": len(words),
+            "char_count": len(text),
+        }
+
+        logger.info("Text file processing completed", file_id=file_metadata.id, word_count=len(words))
+        return {"markdown_content": text, "metadata": metadata}

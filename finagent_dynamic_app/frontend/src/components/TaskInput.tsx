@@ -9,7 +9,7 @@ import React, { useState } from 'react';
 import { Send, Sparkles, TrendingUp, DollarSign, BarChart3, FileText } from 'lucide-react';
 
 interface TaskInputProps {
-  onSubmit: (objective: string, ticker?: string) => void;
+  onSubmit: (objective: string, ticker?: string) => Promise<boolean>;
   isLoading?: boolean;
 }
 
@@ -77,10 +77,9 @@ export const TaskInput: React.FC<TaskInputProps> = ({ onSubmit, isLoading = fals
   const [objective, setObjective] = useState('');
   const [ticker, setTicker] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (objective.trim()) {
-      onSubmit(objective, ticker || undefined);
+    if (objective.trim() && await onSubmit(objective, ticker || undefined)) {
       setObjective('');
       setTicker('');
     }

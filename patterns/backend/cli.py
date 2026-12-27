@@ -10,7 +10,7 @@ import sys
 from typing import Optional
 
 from sequential.sequential import run_sequential_orchestration
-from concurrent.concurrent import run_concurrent_orchestration  
+from concurrent_pattern.concurrent import run_concurrent_orchestration
 from group_chat.group_chat import run_group_chat_orchestration
 from handoff.handoff import run_handoff_orchestration
 from magentic.magentic import run_magentic_orchestration

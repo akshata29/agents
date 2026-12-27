@@ -1,7 +1,15 @@
-"""
-Authentication Package for Deep Research Application
-"""
+"""Authentication package for the Deep Research application (shared Entra/Easy Auth validation)."""
 
-from .auth_utils import get_authenticated_user_details, get_tenantid
+from .principal import (
+    assert_owner,
+    authenticate_request_headers,
+    current_principal,
+    principal_user_id,
+)
 
-__all__ = ["get_authenticated_user_details", "get_tenantid"]
+__all__ = [
+    "assert_owner",
+    "authenticate_request_headers",
+    "current_principal",
+    "principal_user_id",
+]

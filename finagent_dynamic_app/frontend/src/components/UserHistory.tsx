@@ -9,7 +9,7 @@
  */
 
 import { useState, useEffect } from 'react';
-import { apiClient, UserHistoryItem } from '../lib/api';
+import { apiClient, apiErrorMessage, UserHistoryItem } from '../lib/api';
 
 interface UserHistoryProps {
   onSelectTask?: (sessionId: string, planId: string) => void;
@@ -45,9 +45,8 @@ export function UserHistory({ onSelectTask }: UserHistoryProps) {
     try {
       const items = await apiClient.getUserHistory(100); // Get more items for better filtering
       setHistory(items);
-    } catch (err: any) {
-      console.error('Failed to load history:', err);
-      setError(err.message || 'Failed to load history');
+    } catch (err) {
+      setError(apiErrorMessage(err, 'Could not load research history. Check service access.'));
     } finally {
       setLoading(false);
     }

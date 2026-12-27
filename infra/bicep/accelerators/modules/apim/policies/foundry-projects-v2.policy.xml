@@ -1,0 +1,154 @@
+<policies>
+    <inbound>
+        <base />
+        <!-- 1. Keyless Caller Entra JWT Validation with Mandatory Gateway.Invoke App Role (Entra v2.0 + v1.0) -->
+        <validate-jwt
+            header-name="Authorization"
+            failed-validation-httpcode="401"
+            failed-validation-error-message="Unauthorized: valid Entra JWT with Gateway.Invoke claim required."
+            require-expiration-time="true"
+            require-scheme="Bearer"
+            require-signed-tokens="true"
+            output-token-variable-name="caller-jwt">
+            <openid-config url="https://login.microsoftonline.com/{{entra-tenant-id}}/v2.0/.well-known/openid-configuration" />
+            <audiences>
+                <audience>{{apim-gateway-audience}}</audience>
+                <audience>{{apim-gateway-audience-guid}}</audience>
+            </audiences>
+            <issuers>
+                <issuer>https://login.microsoftonline.com/{{entra-tenant-id}}/v2.0</issuer>
+                <issuer>https://sts.windows.net/{{entra-tenant-id}}/</issuer>
+            </issuers>
+            <required-claims>
+                <claim name="roles" match="any">
+                    <value>Gateway.Invoke</value>
+                </claim>
+            </required-claims>
+        </validate-jwt>
+
+        <set-variable name="callerAppId" value="@{
+            var jwt = (Jwt)context.Variables[&quot;caller-jwt&quot;];
+            var appId = jwt.Claims.GetValueOrDefault(&quot;azp&quot;, &quot;&quot;);
+            if (string.IsNullOrEmpty(appId)) {
+                appId = jwt.Claims.GetValueOrDefault(&quot;appid&quot;, &quot;&quot;);
+            }
+            if (string.IsNullOrEmpty(appId)) {
+                return &quot;unknown&quot;;
+            }
+            return appId;
+        }" />
+
+        <!-- Seam S-02: Derive AcceleratorApp strictly from validated JWT azp/appid (never x-accelerator-app header) -->
+        <set-variable name="accelApp" value="@{
+            var appId = &quot;&quot;;
+            if (context.Variables.ContainsKey(&quot;caller-jwt&quot;) &amp;&amp; context.Variables[&quot;caller-jwt&quot;] != null) {
+                var jwt = (Jwt)context.Variables[&quot;caller-jwt&quot;];
+                appId = jwt.Claims.GetValueOrDefault(&quot;azp&quot;, &quot;&quot;);
+                if (string.IsNullOrEmpty(appId)) {
+                    appId = jwt.Claims.GetValueOrDefault(&quot;appid&quot;, &quot;&quot;);
+                }
+            }
+            if (string.IsNullOrEmpty(appId) &amp;&amp; context.Variables.ContainsKey(&quot;callerAppId&quot;) &amp;&amp; context.Variables[&quot;callerAppId&quot;] != null) {
+                appId = (string)context.Variables[&quot;callerAppId&quot;];
+            }
+            if (!string.IsNullOrEmpty(appId)) {
+                if (appId.Equals(&quot;{{finagent-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;finagent&quot;; }
+                if (appId.Equals(&quot;{{finagent-m365-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;m365&quot;; }
+                if (appId.Equals(&quot;{{deepresearch-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;deepresearch&quot;; }
+                if (appId.Equals(&quot;{{advisor-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;advisor&quot;; }
+                if (appId.Equals(&quot;{{eval-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;eval&quot;; }
+                if (appId.Equals(&quot;{{hosted-agents-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;hosted&quot;; }
+            }
+            return &quot;unknown&quot;;
+        }" />
+
+        <!-- Seam S-02: Strictly allowlist x-model-role to planner|specialist|synthesizer|fast|router|unknown -->
+        <set-variable name="modelRole" value="@{
+            var rawRole = context.Request.Headers.GetValueOrDefault(&quot;x-model-role&quot;, &quot;&quot;).Trim().ToLowerInvariant();
+            switch (rawRole) {
+                case &quot;planner&quot;:
+                case &quot;specialist&quot;:
+                case &quot;synthesizer&quot;:
+                case &quot;fast&quot;:
+                case &quot;router&quot;:
+                    return rawRole;
+                default:
+                    return &quot;unknown&quot;;
+            }
+        }" />
+
+        <!-- Strip untrusted client headers -->
+        <set-header name="x-accelerator-app" exists-action="delete" />
+        <set-header name="x-acl-partition-hash" exists-action="delete" />
+
+        <!-- 2. Inbound Prompt Shield & Harm Filtering (H-09: uami-apim Managed Identity for Content Safety) -->
+        <authentication-managed-identity
+            resource="https://cognitiveservices.azure.com/"
+            client-id="{{uami-apim-client-id}}"
+            output-token-variable-name="content-safety-msi-token"
+            ignore-error="false" />
+        <llm-content-safety backend-id="content-safety-backend" shield-prompt="true">
+            <categories output-type="EightSeverityLevels">
+                <category name="Hate" threshold="4" />
+                <category name="SelfHarm" threshold="4" />
+                <category name="Sexual" threshold="4" />
+                <category name="Violence" threshold="4" />
+            </categories>
+        </llm-content-safety>
+
+        <!-- M-02: Enforce per-app request rate limit unconditionally across stateful project calls -->
+        <rate-limit-by-key calls="120" renewal-period="60" counter-key="@((string)context.Variables[&quot;callerAppId&quot;])" />
+
+        <!-- Seam S-13 & S-25: Semantic cache is completely disabled on stateful Foundry Project v2 endpoints -->
+        <llm-token-limit
+            counter-key="@((string)context.Variables[&quot;accelApp&quot;] + &quot;:&quot; + (string)context.Variables[&quot;callerAppId&quot;])"
+            tokens-per-minute="250000"
+            token-quota="25000000"
+            token-quota-period="Daily"
+            estimate-prompt-tokens="true" />
+
+        <llm-emit-token-metric namespace="AcceleratorLLM">
+            <dimension name="API ID" />
+            <dimension name="Backend ID" />
+            <dimension name="AcceleratorApp" value="@((string)context.Variables[&quot;accelApp&quot;])" />
+            <dimension name="CallerAppId" value="@((string)context.Variables[&quot;callerAppId&quot;])" />
+            <dimension name="ModelRole" value="@((string)context.Variables[&quot;modelRole&quot;])" />
+        </llm-emit-token-metric>
+
+        <!-- 3. Keyless Outbound Managed Identity Auth to Microsoft Foundry -->
+        <authentication-managed-identity
+            resource="https://ai.azure.com/"
+            client-id="{{uami-apim-client-id}}"
+            output-token-variable-name="foundry-msi-token"
+            ignore-error="false" />
+        <set-header name="Authorization" exists-action="override">
+            <value>@("Bearer " + (string)context.Variables["foundry-msi-token"])</value>
+        </set-header>
+
+        <!-- Seam S-25: Sticky primary backend ONLY — zero cross-region hop on stateful agents/conversations -->
+        <set-backend-service backend-id="foundry-project-backend" />
+    </inbound>
+    <backend>
+        <!-- Seam S-25 & M-03: Sticky primary retry restricted on 5xx strictly to idempotent GET/HEAD (never POST, preventing duplicate agent/conversation creation) -->
+        <retry condition="@((context.Response.StatusCode == 429 &amp;&amp; (context.Request.Method.Equals(&quot;GET&quot;, StringComparison.OrdinalIgnoreCase) || context.Request.Method.Equals(&quot;HEAD&quot;, StringComparison.OrdinalIgnoreCase) || context.Response.Headers.ContainsKey(&quot;Retry-After&quot;))) || (context.Response.StatusCode &gt;= 500 &amp;&amp; (context.Request.Method.Equals(&quot;GET&quot;, StringComparison.OrdinalIgnoreCase) || context.Request.Method.Equals(&quot;HEAD&quot;, StringComparison.OrdinalIgnoreCase))))" count="2" interval="2" delta="2" max-interval="10" first-fast-retry="false">
+            <forward-request timeout="300" buffer-response="false" />
+        </retry>
+    </backend>
+    <outbound>
+        <base />
+        <llm-content-safety backend-id="content-safety-backend" window-size="1000" window-overlap-size="100">
+            <categories output-type="EightSeverityLevels">
+                <category name="Hate" threshold="4" />
+                <category name="SelfHarm" threshold="4" />
+                <category name="Sexual" threshold="4" />
+                <category name="Violence" threshold="4" />
+            </categories>
+        </llm-content-safety>
+        <set-header name="x-foundry-routing-mode" exists-action="override">
+            <value>sticky-primary</value>
+        </set-header>
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>

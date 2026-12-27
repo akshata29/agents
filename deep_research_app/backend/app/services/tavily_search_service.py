@@ -1,25 +1,47 @@
-"""
-Tavily Search Service for Deep Research application.
+"""Tavily web-search fallback for Deep Research.
 
-Provides search capabilities using Tavily API to retrieve web search results
-and images for research queries.
+Tavily is a REAL, optional third-party web search used only until the P04 IQ gateway replaces it. It sends
+free-text queries outside the Azure boundary, so it is available only when BOTH hold:
+
+* ``TAVILY_API_KEY`` is set (a Key Vault reference at deployment; never a default and never committed), and
+* the shared accelerator flag resolves ``IQ_WEB_FALLBACK=tavily`` (which itself requires
+  ``ALLOW_EXTERNAL_DATA_BOUNDARY=true``; see ``accelerator_common.settings.feature_flags``).
+
+When it is not available, :meth:`TavilySearchService.search` raises :class:`TavilyUnavailableError` with the
+reason. It never returns canned, cached or replayed content, so a missing web source can never be mistaken
+for "the web had nothing to say". Failures of an available service raise :class:`TavilySearchError`.
+
+Privacy: query text, URLs and response bodies are never logged (only lengths and counts), and error
+messages carry the exception type and HTTP status only.
 """
 
-import aiohttp
+from __future__ import annotations
+
+from typing import Any, Dict, Iterable, List, Optional
+
+import httpx
 import structlog
-from typing import Dict, List, Optional, Any, Iterable
+from accelerator_common.settings import load_feature_flags
+
+logger = structlog.get_logger(__name__)
 
 
 def _strip_private_keys(data: Dict[str, Any]) -> Dict[str, Any]:
     """Return a shallow copy without private keys."""
     return {k: v for k, v in data.items() if not k.startswith("_")}
 
-logger = structlog.get_logger(__name__)
+
+class TavilyUnavailableError(RuntimeError):
+    """The optional Tavily web fallback is not configured or not permitted (never a silent no-op)."""
+
+
+class TavilySearchError(RuntimeError):
+    """An available Tavily call failed. The message carries the error type / HTTP status only."""
 
 
 class Source:
     """Represents a text search result source"""
-    
+
     def __init__(self, title: str, content: str, url: str):
         self._data: Dict[str, Any] = {
             "title": title,
@@ -81,7 +103,7 @@ class Source:
 
 class ImageSource:
     """Represents an image search result"""
-    
+
     def __init__(self, url: str, description: Optional[str] = None):
         self._data: Dict[str, Any] = {
             "url": url,
@@ -131,48 +153,93 @@ class ImageSource:
         return f"ImageSource(url={self.url!r})"
 
 
+def _clip_content(content: str, limit: int) -> str:
+    """Clip ``content`` to ``limit`` characters, preferring a sentence boundary."""
+    if len(content) <= limit:
+        return content
+    truncated = content[:limit]
+    last_period = truncated.rfind(".")
+    if last_period > limit * 0.9:
+        return truncated[: last_period + 1]
+    return truncated + "..."
+
+
 class TavilySearchService:
-    """Service for performing web searches using Tavily API"""
-    
+    """Optional web search via the Tavily API (real service; explicit unavailability)."""
+
     MAX_QUERY_LENGTH = 400  # Tavily API limit
-    
-    def __init__(self, api_key: str):
-        self.api_key = api_key
-        self.base_url = "https://api.tavily.com"
-    
+    MAX_CONTENT_CHARS = 80000  # per-source cap
+    DEFAULT_BASE_URL = "https://api.tavily.com"
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        *,
+        web_fallback_enabled: Optional[bool] = None,
+        base_url: Optional[str] = None,
+        timeout_seconds: float = 30.0,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+    ):
+        self.api_key = (api_key or "").strip() or None
+        if web_fallback_enabled is None:
+            # The shared flag resolves profile + ALLOW_EXTERNAL_DATA_BOUNDARY + IQ_WEB_FALLBACK.
+            web_fallback_enabled = load_feature_flags().iq_web_fallback == "tavily"
+        self._web_fallback_enabled = bool(web_fallback_enabled)
+        self.base_url = (base_url or self.DEFAULT_BASE_URL).rstrip("/")
+        self._timeout = timeout_seconds
+        self._transport = transport
+
+    # ------------------------------------------------------------------ availability
+    @property
+    def available(self) -> bool:
+        """True only when a key is configured AND the web fallback is permitted."""
+        return self.api_key is not None and self._web_fallback_enabled
+
+    @property
+    def unavailable_reason(self) -> Optional[str]:
+        """Why the fallback is off (setting names only; no values), or ``None`` when available."""
+        if self.api_key is None:
+            return "TAVILY_API_KEY is not configured (set it as a Key Vault reference)"
+        if not self._web_fallback_enabled:
+            return (
+                "the web fallback is disabled (set IQ_WEB_FALLBACK=tavily and "
+                "ALLOW_EXTERNAL_DATA_BOUNDARY=true to permit sending queries to Tavily)"
+            )
+        return None
+
     def _truncate_query(self, query: str) -> str:
         """
         Truncate query to fit within Tavily's 400-character limit.
-        
+
         Args:
             query: Original query string
-            
+
         Returns:
             Truncated query that fits within API limits
         """
         if len(query) <= self.MAX_QUERY_LENGTH:
             return query
-        
+
         # Try to truncate at word boundaries when possible
         truncated = query[:self.MAX_QUERY_LENGTH]
-        
+
         # Find the last space to avoid cutting off mid-word
         last_space = truncated.rfind(' ')
         if last_space > self.MAX_QUERY_LENGTH * 0.8:  # Only if we don't lose too much
             truncated = truncated[:last_space]
-        
+
+        # Lengths only: the query text is user-supplied content and is never logged.
         logger.warning(
             "Query truncated for Tavily API",
             original_length=len(query),
             truncated_length=len(truncated),
-            original_query=query[:100] + "..." if len(query) > 100 else query
         )
-        
+
         return truncated
-    
+
     async def search(
-        self, 
-        query: str, 
+        self,
+        query: str,
         max_results: int = 5,
         search_depth: str = "advanced",
         topic: str = "general",
@@ -180,157 +247,115 @@ class TavilySearchService:
     ) -> Dict[str, Any]:
         """
         Perform a web search using Tavily API
-        
+
         Args:
             query: The search query
             max_results: Maximum number of results to return
             search_depth: Search depth ('basic' or 'advanced')
             topic: Search topic/category
             include_images: Whether to include image results
-            
+
         Returns:
             Dictionary containing search results with 'sources' and 'images' keys
+
+        Raises:
+            TavilyUnavailableError: the web fallback is not configured or not permitted.
+            TavilySearchError: the call failed (type / HTTP status only in the message).
         """
-        if not self.api_key:
-            logger.error("Tavily API key not configured")
-            raise ValueError("Tavily API key is required but not configured")
-            
+        if not self.available:
+            raise TavilyUnavailableError(f"Web search is unavailable: {self.unavailable_reason}")
+
+        truncated_query = self._truncate_query(query)
+        search_params = {
+            "query": truncated_query.replace("\\", "").replace('"', ""),
+            "search_depth": search_depth,
+            "topic": topic,
+            "max_results": max(1, min(int(max_results), 20)),
+            "include_images": include_images,
+            "include_image_descriptions": True,
+            "include_answer": False,
+            "include_raw_content": True
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}"
+        }
+
         try:
-            # Truncate query to fit within API limits
-            truncated_query = self._truncate_query(query)
-            
-            # Prepare search parameters
-            search_params = {
-                "query": truncated_query.replace("\\", "").replace('"', ""),
-                "search_depth": search_depth,
-                "topic": topic,
-                "max_results": max_results,
-                "include_images": include_images,
-                "include_image_descriptions": True,
-                "include_answer": False,
-                "include_raw_content": True
-            }
-            
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}"
-            }
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    f"{self.base_url}/search",
-                    json=search_params,
-                    headers=headers
-                ) as response:
-                    if response.status != 200:
-                        error_text = await response.text()
-                        logger.error(
-                            "Tavily API request failed",
-                            status=response.status,
-                            error=error_text
-                        )
-                        raise Exception(f"Tavily API error ({response.status}): {error_text}")
-                    
-                    data = await response.json()
-                    
-                    # Parse results
-                    results = data.get("results", [])
-                    images = data.get("images", [])
-                    
-                    # Convert to our internal format
-                    sources = []
-                    for result in results:
-                        if result.get("content") and result.get("url"):
-                            # Use raw_content if available, but limit its size
-                            raw_content = result.get("raw_content", "")
-                            regular_content = result.get("content", "")
-                            
-                            # Choose content source and apply length limits
-                            if raw_content and len(raw_content) <= 80000:  # 80KB limit per source
-                                content = raw_content
-                            elif regular_content and len(regular_content) <= 80000:
-                                content = regular_content
-                            elif raw_content:
-                                # Truncate raw content at sentence boundary
-                                truncated = raw_content[:80000]
-                                last_period = truncated.rfind('.')
-                                if last_period > 72000:  # Keep if we don't lose too much
-                                    content = truncated[:last_period + 1]
-                                else:
-                                    content = truncated + "..."
-                                logger.debug(
-                                    "Raw content truncated for source",
-                                    url=result.get("url", ""),
-                                    original_length=len(raw_content),
-                                    truncated_length=len(content)
-                                )
-                            else:
-                                # Truncate regular content
-                                truncated = regular_content[:80000]
-                                last_period = truncated.rfind('.')
-                                if last_period > 72000:
-                                    content = truncated[:last_period + 1]
-                                else:
-                                    content = truncated + "..."
-                                logger.debug(
-                                    "Regular content truncated for source",
-                                    url=result.get("url", ""),
-                                    original_length=len(regular_content),
-                                    truncated_length=len(content)
-                                )
-                            
-                            source = Source(
-                                title=result.get("title", ""),
-                                content=content,
-                                url=result.get("url", "")
-                            )
-                            sources.append(source)
-                    
-                    # Convert images
-                    image_sources = []
-                    for image in images:
-                        if image.get("url"):
-                            image_source = ImageSource(
-                                url=image.get("url", ""),
-                                description=image.get("description", "")
-                            )
-                            image_sources.append(image_source)
-                    
-                    logger.info(
-                        "Tavily search completed",
-                        original_query=query[:100] + "..." if len(query) > 100 else query,
-                        truncated_query=truncated_query[:100] + "..." if len(truncated_query) > 100 else truncated_query,
-                        results_count=len(sources),
-                        images_count=len(image_sources)
-                    )
-                    
-                    return {
-                        "sources": sources,
-                        "images": image_sources
-                    }
-                    
-        except Exception as e:
-            logger.error("Tavily search failed", query=query, error=str(e))
-            raise Exception(f"Tavily search failed: {str(e)}")
-    
+            async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
+                response = await client.post(f"{self.base_url}/search", json=search_params, headers=headers)
+        except httpx.HTTPError as exc:
+            logger.error("Tavily search failed", error_type=type(exc).__name__)
+            raise TavilySearchError(f"Tavily search failed ({type(exc).__name__})") from exc
+
+        if response.status_code != 200:
+            logger.error("Tavily API request failed", status=response.status_code)
+            raise TavilySearchError(f"Tavily search failed (HTTP {response.status_code})")
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            logger.error("Tavily returned a non-JSON response")
+            raise TavilySearchError("Tavily search failed (invalid JSON response)") from exc
+
+        sources: List[Source] = []
+        for result in data.get("results", []) or []:
+            if not (result.get("content") and result.get("url")):
+                continue
+            # Prefer whole raw page content when it fits the per-source cap, then the snippet; only
+            # clip (at a sentence boundary where possible) when neither fits.
+            raw_content = result.get("raw_content") or ""
+            regular_content = result.get("content") or ""
+            if raw_content and len(raw_content) <= self.MAX_CONTENT_CHARS:
+                content = raw_content
+            elif regular_content and len(regular_content) <= self.MAX_CONTENT_CHARS:
+                content = regular_content
+            else:
+                content = _clip_content(raw_content or regular_content, self.MAX_CONTENT_CHARS)
+            sources.append(
+                Source(
+                    title=result.get("title", ""),
+                    content=content,
+                    url=result.get("url", ""),
+                )
+            )
+
+        image_sources: List[ImageSource] = []
+        for image in data.get("images", []) or []:
+            # Tavily returns plain URL strings unless image descriptions are requested.
+            if isinstance(image, str):
+                image = {"url": image, "description": ""}
+            if image.get("url"):
+                image_sources.append(
+                    ImageSource(url=image.get("url", ""), description=image.get("description", ""))
+                )
+
+        logger.info(
+            "Tavily search completed",
+            query_chars=len(query),
+            results_count=len(sources),
+            images_count=len(image_sources),
+        )
+        return {"sources": sources, "images": image_sources}
+
     def format_context_for_llm(self, sources: List[Source], max_total_chars: int = 240000) -> str:
         """
         Format search results as context for LLM processing with content length limits
-        
+
         Args:
             sources: List of search result sources
             max_total_chars: Maximum total characters for all content combined
-            
+
         Returns:
             Formatted context string with citations, truncated if necessary
         """
         if not sources:
             return "No search results available."
-        
+
         context_parts = []
         total_chars = 0
         max_chars_per_source = max_total_chars // max(len(sources), 1)  # Distribute evenly
-        
+
         for idx, source in enumerate(sources, 1):
             # Calculate remaining space
             remaining_chars = max_total_chars - total_chars
@@ -342,10 +367,10 @@ class TavilySearchService:
                     total_chars=total_chars
                 )
                 break
-            
+
             # Limit this source's content to available space or per-source limit
             source_char_limit = min(max_chars_per_source, remaining_chars - 100)  # Reserve space for metadata
-            
+
             # Truncate content if necessary
             content = source.content
             if len(content) > source_char_limit:
@@ -354,47 +379,47 @@ class TavilySearchService:
                 last_period = truncated.rfind('.')
                 last_newline = truncated.rfind('\n')
                 last_boundary = max(last_period, last_newline)
-                
+
                 if last_boundary > source_char_limit * 0.7:  # Only if we don't lose too much
                     content = truncated[:last_boundary + 1]
                 else:
                     content = truncated + "..."
-                
+
                 logger.debug(
                     "Source content truncated",
                     source_index=idx,
                     original_length=len(source.content),
                     truncated_length=len(content)
                 )
-            
+
             # Format with citation number
             source_text = f"[{idx}] {source.title}\nURL: {source.url}\n{content}\n"
             context_parts.append(source_text)
             total_chars += len(source_text)
-        
+
         return "\n".join(context_parts)
-    
+
     async def search_and_format(
-        self, 
-        query: str, 
+        self,
+        query: str,
         research_goal: str,
         max_results: int = 5
     ) -> Dict[str, Any]:
         """
         Perform search and format results for LLM consumption
-        
+
         Args:
             query: The search query
             research_goal: The research goal/objective
             max_results: Maximum number of results
-            
+
         Returns:
             Dictionary with formatted context and metadata
         """
         search_results = await self.search(query, max_results=max_results)
-        
+
         context = self.format_context_for_llm(search_results["sources"])
-        
+
         return {
             "query": query,
             "research_goal": research_goal,

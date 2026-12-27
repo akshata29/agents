@@ -11,21 +11,15 @@ from datetime import datetime
 import structlog
 
 # Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentRunResponseUpdate, AgentThread
+from agent_framework import AgentResponse, AgentResponseUpdate, AgentSession, Content, Message
+from .base import AgentExecutionError, DataUnavailableError, SpecialistAgent
 
-# Import data providers
-import sys
-from pathlib import Path
-bridge_dir = Path(__file__).parent.parent
-if str(bridge_dir) not in sys.path:
-    sys.path.insert(0, str(bridge_dir))
-
-from helpers.fmputils import FMPUtils
+from ..helpers.fmputils import FMPProviderError, FMPUtils
 
 logger = structlog.get_logger(__name__)
 
 
-class EarningsAgent(BaseAgent):
+class EarningsAgent(SpecialistAgent):
     """
     Earnings Calls Analyst Agent - Earnings intelligence specialist.
     
@@ -62,7 +56,7 @@ Be objective and balanced in extracting both positive and negative signals."""
         name: str = "EarningsAgent",
         description: str = "Earnings calls and management commentary specialist",
         chat_client: Any = None,  # Changed from azure_client to chat_client
-        model: str = "gpt-4o",
+        model: Optional[str] = None,
         fmp_api_key: Optional[str] = None
     ):
         """Initialize Earnings Agent following MAF pattern."""
@@ -88,22 +82,23 @@ Be objective and balanced in extracting both positive and negative signals."""
             "analyze_guidance"
         ]
     
-    async def run(
+    async def _run_impl(
         self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
+        messages: str | Message | list[str] | list[Message] | None = None,
         *,
-        thread: AgentThread | None = None,
+        stream: bool = False,
+        session: AgentSession | None = None,
         **kwargs: Any
-    ) -> AgentRunResponse:
+    ) -> AgentResponse:
         """Execute earnings call analysis (MAF required method)."""
         # Normalize input messages
         normalized_messages = self._normalize_messages(messages)
         
         if not normalized_messages:
-            return AgentRunResponse(messages=[
-                ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text="Hello! I'm an earnings analysis agent. Please provide a ticker symbol.")]
+            return AgentResponse(messages=[
+                Message(
+                    role="assistant",
+                    contents=[Content.from_text(text="Hello! I'm an earnings analysis agent. Please provide a ticker symbol.")]
                 )
             ])
         
@@ -114,10 +109,11 @@ Be objective and balanced in extracting both positive and negative signals."""
         last_message = normalized_messages[-1]
         task = last_message.text if hasattr(last_message, 'text') else str(last_message)
         year = context.get("year", kwargs.get("year", "latest"))
+        quarter = context.get("quarter", kwargs.get("quarter"))
         
         logger.info(
             "EarningsAgent starting",
-            task=task,
+            task_length=len(task),
             ticker=ticker,
             year=year,
             context_keys=list(context.keys())
@@ -125,7 +121,7 @@ Be objective and balanced in extracting both positive and negative signals."""
         
         # Fetch real earnings call transcript
         logger.info(f"Fetching earnings call transcript for {ticker}")
-        transcript_data = await self._fetch_earnings_data(ticker, year)
+        transcript_data = await self._fetch_earnings_data(ticker, year, quarter)
         
         # Build analysis prompt with real transcript
         prompt = self._build_analysis_prompt_with_data(task, ticker, year, transcript_data, context)
@@ -136,6 +132,9 @@ Be objective and balanced in extracting both positive and negative signals."""
             prompt_length=len(prompt),
             has_transcript=bool(transcript_data.get("transcript"))
         )
+
+        if not transcript_data.get("transcript"):
+            raise DataUnavailableError("earnings", transcript_data.get("provider_status"))
         
         try:
             logger.info(f"EarningsAgent calling LLM for {ticker}")
@@ -169,26 +168,21 @@ Be objective and balanced in extracting both positive and negative signals."""
             })
             context["artifacts"] = artifacts
             
-            return AgentRunResponse(
-                content=result_text,
-                context=context
-            )
+            return self._create_response(result_text)
             
         except Exception as e:
             logger.error(
                 f"EarningsAgent error analyzing {ticker}",
-                error=str(e),
+                error_type=type(e).__name__,
                 ticker=ticker
             )
-            return AgentRunResponse(
-                content=f"Error analyzing earnings calls for {ticker}: {str(e)}",
-                context=context
-            )
+            raise AgentExecutionError(f"Earnings analysis failed for {ticker}: {e}") from e
     
     async def _fetch_earnings_data(
         self,
         ticker: str,
-        year: str = "latest"
+        year: str = "latest",
+        quarter: Any = None,
     ) -> Dict[str, Any]:
         """
         Fetch real earnings call transcript from FMP API.
@@ -210,7 +204,7 @@ Be objective and balanced in extracting both positive and negative signals."""
         
         try:
             logger.info(f"Fetching earnings transcript from FMP for {ticker} year={year}")
-            transcript = self.fmp_utils.get_earning_calls(ticker, year)
+            transcript = await asyncio.to_thread(self.fmp_utils.get_earning_calls, ticker, year, quarter)
             
             if not transcript:
                 logger.warning(f"No earnings transcript found for {ticker} year={year}")
@@ -234,17 +228,16 @@ Be objective and balanced in extracting both positive and negative signals."""
                 "source": "FMP API"
             }
             
-        except Exception as e:
-            logger.error(
-                f"Error fetching earnings transcript for {ticker}",
-                error=str(e),
-                ticker=ticker,
-                year=year
+        except Exception as exc:
+            logger.warning(
+                "Earnings transcript unavailable",
+                error_type=type(exc).__name__,
+                status_code=exc.status_code if isinstance(exc, FMPProviderError) else None,
             )
             return {
                 "transcript": "",
                 "year": year,
-                "error": str(e),
+                "provider_status": exc.status_code if isinstance(exc, FMPProviderError) else None,
                 "fetched_at": datetime.now().isoformat()
             }
     
@@ -285,7 +278,6 @@ Please inform the user that earnings call data is not available for this period.
 Suggest they try a different year or check if the company has held earnings calls recently.
 """
             return prompt
-        
         # Truncate very long transcripts (keep first 15000 chars for context)
         transcript_excerpt = transcript[:15000]
         if len(transcript) > 15000:
@@ -319,52 +311,3 @@ Be objective and balanced - include both positive and negative signals.
 """
         
         return prompt
-    
-    async def _execute_llm(self, prompt: str, session_id: Optional[str] = None) -> str:
-        """Execute LLM call using agent_framework's AzureAIAgentClient."""
-        if not self.chat_client:
-            return f"[Simulated Earnings Analysis]\n{prompt}"
-        
-        from agent_framework import ChatMessage, Role
-        
-        messages = [
-            ChatMessage(role=Role.SYSTEM, text=self.system_prompt),
-            ChatMessage(role=Role.USER, text=prompt)
-        ]
-        
-        response = await self.chat_client.get_response(
-            messages=messages,
-            max_tokens=2000,
-            store=True,
-            conversation_id=session_id,
-            metadata={"maf_agent": self.name},
-        )
-        
-        return response.text
-    
-    def _create_response(self, text: str) -> AgentRunResponse:
-        """Create agent response following MAF pattern."""
-        return AgentRunResponse(messages=[
-            ChatMessage(role=Role.ASSISTANT, contents=[TextContent(text=text)])
-        ])
-    
-    async def run_stream(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AsyncIterable[AgentRunResponseUpdate]:
-        """Execute and yield streaming response (MAF required method)."""
-        response = await self.run(messages, thread=thread, **kwargs)
-        for message in response.messages:
-            if message.contents:
-                for content in message.contents:
-                    if isinstance(content, TextContent):
-                        yield AgentRunResponseUpdate(contents=[content], role=Role.ASSISTANT)
-    
-    async def process(self, task: str, context: Dict[str, Any] = None, session_id: Optional[str] = None) -> str:
-        """Legacy method for YAML workflow compatibility."""
-        context = context or {}
-        response = await self.run(messages=task, thread=None, ticker=context.get('ticker'), context=context, session_id=session_id)
-        return response.messages[-1].text if response.messages else ""

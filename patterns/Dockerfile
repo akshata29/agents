@@ -1,4 +1,7 @@
-# Multi-stage build for patterns App
+# Multi-stage build for the patterns app.
+# BUILD CONTEXT = REPOSITORY ROOT (the image installs ./accelerator_common):
+#   docker build -f patterns/Dockerfile -t patterns .
+#
 # Stage 1: Build Frontend
 FROM node:18-alpine AS frontend-builder
 
@@ -8,37 +11,31 @@ WORKDIR /app/frontend
 COPY patterns/frontend/package*.json ./
 RUN npm ci
 
-# Copy frontend source
+# Copy frontend source and build
 COPY patterns/frontend/ ./
-
-# Build frontend
 RUN npm run build
 
-# Stage 2: Build Backend
+# Stage 2: Build Backend dependencies (accelerator_common + app requirements)
 FROM python:3.11-slim AS backend-builder
 
-WORKDIR /app
+# The layout mirrors the repo so requirements.txt's ../../accelerator_common resolves:
+#   /app/accelerator_common  and  /app/patterns/backend
+WORKDIR /app/patterns/backend
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    gcc \
-    g++ \
+RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy backend requirements
-COPY patterns/backend/requirements.txt ./
-
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+COPY constraints-maf128.txt /app/constraints-maf128.txt
+COPY accelerator_common /app/accelerator_common
+COPY patterns/backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt -c /app/constraints-maf128.txt
 
 # Stage 3: Runtime
 FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    curl \
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy Python dependencies from builder
@@ -51,7 +48,6 @@ ENV FRONTEND_DIST_PATH=/app/frontend/dist
 
 # Copy backend application code and config
 COPY patterns/backend /app/backend
-COPY patterns/backend/requirements.txt /app/
 
 # Copy built frontend static files to be served by FastAPI
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
@@ -59,15 +55,15 @@ COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 # Create necessary directories
 RUN mkdir -p /app/backend/logs /app/backend/data
 
-# Expose port
+# Run as a non-root user
+RUN useradd --system --uid 10001 appuser && chown -R appuser /app
+USER appuser
+
 EXPOSE 8000
 
-# Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD curl -f http://localhost:8000/health || exit 1
 
-# Set working directory for the backend runtime
 WORKDIR /app/backend
 
-# Run the application
 CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]

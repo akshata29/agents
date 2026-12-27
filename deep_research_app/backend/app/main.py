@@ -1,23 +1,33 @@
 """
 Deep Research Backend API
 
-FastAPI backend for the Deep Research application using MAF.
+FastAPI backend for the Deep Research application on the GA Microsoft Agent Framework.
 Provides REST and WebSocket endpoints for workflow execution, monitoring, and real-time updates.
+
+Runtime seams (P02-T03):
+
+* Models: ``ResearchRuntime`` over ``accelerator_common.foundry.FoundryRuntimeFactory`` - keyless,
+  routed through the APIM AI gateway (the factory owns ``x-model-role`` and the stateless ``store=False``).
+* Identity: bearer tokens validated by ``accelerator_common.identity`` (``app.auth``); every research
+  run, document and session is owned by the caller and is only ever served back to that caller.
+* State: ``ResearchRepository`` over the shared Cosmos store (no runtime container creation).
+* Web search: Tavily stays an optional, explicit fallback; when it is not enabled the research runs on the
+  uploaded documents and says so - it never substitutes canned results.
 """
 
 import asyncio
 import os
-import sys
-import json
+import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional, AsyncIterable, Sequence, Set
+from typing import Dict, Any, List, Optional, Set
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Request, Body
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 import structlog
 from dotenv import load_dotenv
@@ -31,64 +41,72 @@ if env_path.exists():
 else:
     print(f"[WARNING] No .env file found at {env_path}")
 
-# Add framework to path - add the parent directory that contains 'framework' package
-framework_parent = Path(__file__).parent.parent.parent.parent
-if str(framework_parent) not in sys.path:
-    sys.path.insert(0, str(framework_parent))
-
-# Now import from local MAF utilities
+# Local MAF utilities (GA ``agent_framework`` under the hood)
 from app.maf import (
-    WorkflowEngine,
-    WorkflowStatus,
-    TaskStatus,
-    MagenticOrchestrator,
     AgentRegistry,
-    ObservabilityService,
-    MCPClient,
+    OrchestrationError,
+    ResearchOrchestrator,
     Settings,
+    init_observability,
+)
+
+# Identity, persistence and model seams
+from app.auth import (
+    assert_owner,
+    authenticate_request_headers,
+    current_principal,
+    principal_user_id,
+)
+from app.models.persistence_models import (
+    ResearchRun,
+    is_valid_session_id,
+    new_session_id,
+    utc_now,
+)
+from app.persistence import PersistenceUnavailableError, ResearchRepository
+from app.services.research_runtime import (
+    ResearchConfigError,
+    ResearchModelError,
+    ResearchRuntime,
+    parse_json_value,
 )
 
 # Import our advanced services
 from app.services.advanced_prompting_service import AdvancedPromptingService
 
-# Microsoft Agent Framework imports
-from agent_framework import (
-    BaseAgent, AgentRunResponse, AgentRunResponseUpdate,
-    AgentThread, ChatMessage, Role, TextContent
-)
-
-# Azure OpenAI and Tavily imports
-from openai import AzureOpenAI
-from tavily import TavilyClient
+# Microsoft Agent Framework (GA) imports
+from agent_framework import AgentResponse, AgentResponseUpdate
+from accelerator_common.foundry import ModelRole
+from accelerator_common.identity.credentials import build_async_credential
 
 # Import services
 from .services.tavily_search_service import (
+    TavilySearchError,
     TavilySearchService,
-    Source,
+    TavilyUnavailableError,
+    ensure_source_dict,
     ensure_sources_dict,
 )
-from .services.export_service import ExportService, get_export_service
+from .services.export_service import get_export_service
 from .services.file_handler import FileHandler
 from .services.document_intelligence_service import DocumentIntelligenceService
 from .services.document_research_service import DocumentResearchService
+from .services.model_config_service import MODEL_CONFIGS_BY_DEPTH, ModelConfigService
 
 # Import configuration
-from .config.research_config import (
-    DEPTH_CONFIGS, DEPTH_PROMPTS,
-    get_depth_config, get_depth_prompts, get_research_aspects
-)
+from .config.research_config import DEPTH_CONFIGS, DEPTH_PROMPTS
 
 # Import validation service
-from .services.research_validation import get_validator, ValidationResult
+from .services.research_validation import get_validator
 
 # Import MAF workflow module
 from . import maf_workflow
 
 # Import advanced research techniques
 from .advanced_research import (
-    assess_source_quality, filter_sources_by_tier,
+    assess_source_quality,
     analyze_research_gaps, multi_perspective_analysis,
-    fact_check_claims, SourceTier, PerspectiveRole
+    fact_check_claims,
 )
 # Import routers
 from app.routers import sessions
@@ -96,22 +114,125 @@ from app.routers import files as files_router
 
 logger = structlog.get_logger(__name__)
 
-# Global state
-workflow_engine: Optional[WorkflowEngine] = None
+# Global state (the lifespan wires these; routes check them before use)
 agent_registry: Optional[AgentRegistry] = None
-orchestrator: Optional[MagenticOrchestrator] = None
+orchestrator: Optional[ResearchOrchestrator] = None
+research_runtime: Optional[ResearchRuntime] = None
+tavily_service: Optional[TavilySearchService] = None
+repository: Optional[ResearchRepository] = None
 active_executions: Dict[str, Dict[str, Any]] = {}
-websocket_connections: List[WebSocket] = []
+websocket_connections: Dict[str, List[WebSocket]] = {}  # execution_id -> sockets authenticated as that run's owner
 
 # File handling services
 file_handler: Optional[FileHandler] = None
 doc_intelligence: Optional[DocumentIntelligenceService] = None
 doc_research_service: Optional[DocumentResearchService] = None
 
+#: Exceptions whose message is content-free by construction (type / status / configuration only), so it is
+#: safe to show to the caller. Everything else is reported by exception type only - never ``str(exc)``,
+#: which can echo prompts, queries, document text or service payloads.
+_CONTENT_FREE_ERRORS = (
+    ResearchConfigError,
+    ResearchModelError,
+    OrchestrationError,
+    TavilyUnavailableError,
+    TavilySearchError,
+    maf_workflow.ResearchEvidenceError,
+)
+
+
+def _safe_error_text(exc: BaseException) -> str:
+    """Caller-safe description of a failure (never user content, secrets or service payloads)."""
+    if isinstance(exc, _CONTENT_FREE_ERRORS):
+        return str(exc)
+    return f"Research failed ({type(exc).__name__})"
+
+
+def _owned_run_or_404(user_id: str, execution_id: str) -> Optional[Dict[str, Any]]:
+    """The in-memory execution record when it belongs to ``user_id`` (404 for a missing or foreign one).
+
+    ``None`` means "not active in this process" (look it up in persistence instead).
+    """
+    info = active_executions.get(execution_id)
+    if info is None:
+        return None
+    owner = info.get("user_id")
+    if not owner or owner != user_id:
+        # Same answer as for a missing execution so existence is not revealed across users.
+        raise HTTPException(status_code=404, detail="Execution not found")
+    return info
+
+
+async def _persisted_run_or_404(user_id: str, execution_id: str) -> ResearchRun:
+    """Load a persisted run owned by ``user_id`` (404 when missing or owned by someone else)."""
+    if repository is None:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    try:
+        run = await repository.get_run(execution_id)
+    except Exception as exc:  # noqa: BLE001 - surfaced as a typed, content-free 503
+        logger.error("Failed to load research run", error_type=type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Research history is temporarily unavailable") from exc
+    if run is None or not run.user_id or run.user_id != user_id:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    return run
+
+
+def _unsubscribe(execution_id: str, websocket: WebSocket) -> None:
+    """Forget a socket that was subscribed to ``execution_id``."""
+    sockets = websocket_connections.get(execution_id)
+    if sockets and websocket in sockets:
+        sockets.remove(websocket)
+    if not sockets:
+        websocket_connections.pop(execution_id, None)
+
+
+async def broadcast_to_execution(execution_id: str, message: Dict[str, Any]) -> None:
+    """Send ``message`` to the sockets of ``execution_id`` only (never to other executions or users)."""
+    payload = sanitize_for_json(message)
+    for ws in list(websocket_connections.get(execution_id, [])):
+        try:
+            await ws.send_json(payload)
+        except Exception as exc:  # noqa: BLE001 - a dead socket must not fail the research run
+            logger.warning("WebSocket send failed", execution_id=execution_id, error_type=type(exc).__name__)
+            _unsubscribe(execution_id, ws)
+
+
+_TERMINAL_STATUSES = ("success", "completed", "failed", "cancelled")
+
+
+def _deployment_catalog() -> List[Dict[str, Any]]:
+    """The chat-model catalog offered to the UI: one entry per distinct accelerator role alias.
+
+    The aliases are the gateway deployment aliases served by ``ResearchRuntime.aliases`` (planner, specialist,
+    synthesizer, fast, router). This is not a listing of an Azure OpenAI account: no management-plane call and no key.
+    """
+    if research_runtime is None:
+        return []
+    catalog: List[Dict[str, Any]] = []
+    seen: set = set()
+    for role, alias in research_runtime.aliases.items():
+        alias = (alias or "").strip()
+        if not alias or alias in seen:
+            continue
+        seen.add(alias)
+        catalog.append(
+            {
+                "deployment_name": alias,
+                "model_name": alias,
+                "model_version": None,
+                "model_type": "chat",
+                "role": role,
+            }
+        )
+    return catalog
+
 
 # Helper function to prepare document context
-async def prepare_document_context(document_ids: List[str]) -> Optional[Dict[str, Any]]:
-    """Prepare document context for research from selected document IDs."""
+async def prepare_document_context(document_ids: List[str], user_id: str) -> Optional[Dict[str, Any]]:
+    """Prepare document context for research from the caller's selected document IDs.
+
+    Only documents owned by ``user_id`` are read; any other id is treated exactly like a missing document.
+    """
     if not document_ids or not doc_research_service:
         return None
 
@@ -119,14 +240,14 @@ async def prepare_document_context(document_ids: List[str]) -> Optional[Dict[str
         logger.info("Preparing document context", document_count=len(document_ids))
 
         # Get document statistics
-        stats = await doc_research_service.get_document_stats(document_ids)
+        stats = await doc_research_service.get_document_stats(document_ids, user_id)
 
         # Retrieve all document content
         document_sources: List[Dict[str, Any]] = []
         document_context_parts: List[str] = []
 
         for doc_id in document_ids:
-            doc_source = await doc_research_service._get_document_source(doc_id, "")
+            doc_source = await doc_research_service._get_document_source(doc_id, "", user_id)
             if doc_source:
                 document_sources.extend(ensure_sources_dict(doc_source["sources"]))
                 document_context_parts.append(doc_source["context"])
@@ -145,10 +266,12 @@ async def prepare_document_context(document_ids: List[str]) -> Optional[Dict[str
             "document_context": document_context,
             "document_sources": document_sources,
             "document_stats": stats,
+            "documents_requested": len(document_ids),
+            "documents_loaded": len(document_context_parts),
         }
 
     except Exception as e:
-        logger.error("Failed to prepare document context", error=str(e))
+        logger.error("Failed to prepare document context", error_type=type(e).__name__)
         return None
 
 
@@ -166,18 +289,11 @@ def sanitize_for_json(value: Any) -> Any:
     if isinstance(value, (list, tuple, set)):
         return [sanitize_for_json(item) for item in value]
 
-    if isinstance(value, AgentRunResponse):
-        if hasattr(value, "model_dump"):
-            return sanitize_for_json(value.model_dump())
-        if hasattr(value, "dict"):
-            return sanitize_for_json(value.dict())
-        return str(value)
-
-    if isinstance(value, AgentRunResponseUpdate):
-        if hasattr(value, "model_dump"):
-            return sanitize_for_json(value.model_dump())
-        if hasattr(value, "dict"):
-            return sanitize_for_json(value.dict())
+    if isinstance(value, (AgentResponse, AgentResponseUpdate)):
+        for method_name in ("to_dict", "model_dump", "dict"):
+            method = getattr(value, method_name, None)
+            if callable(method):
+                return sanitize_for_json(method())
         return str(value)
 
     if hasattr(value, "isoformat") and callable(getattr(value, "isoformat")):
@@ -192,450 +308,86 @@ def sanitize_for_json(value: Any) -> Any:
     return str(value)
 
 
-# Custom Agent Classes
-class AIResearchAgent(BaseAgent):
-    """AI-powered research agent using Azure OpenAI (Microsoft Agent Framework compliant)."""
-    
-    def __init__(
-        self,
-        agent_id: str,
-        name: str,
-        description: str,
-        azure_client: AzureOpenAI,
-        model: str,
-        system_prompt: str,
-        temperature: float = 0.7,
-        max_tokens: int = 2000
-    ):
-        # Initialize Microsoft Agent Framework's BaseAgent
-        super().__init__(name=name, description=description)
-        
-        # Store our custom attributes
-        self.agent_id = agent_id
-        self.azure_client = azure_client
-        self.model = model
-        self.system_prompt = system_prompt
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-    
-    async def run(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AgentRunResponse:
-        """Execute the agent and return a complete response.
-        
-        This is the required method for Microsoft Agent Framework compatibility.
-        
-        Args:
-            messages: The message(s) to process
-            thread: The conversation thread (optional)
-            **kwargs: Additional keyword arguments
-            
-        Returns:
-            AgentRunResponse containing the agent's reply
-        """
-        # Normalize input messages to a list
-        normalized_messages = self._normalize_messages(messages)
-        
-        if not normalized_messages:
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text="Hello! I'm an AI research agent. How can I help you?")]
-            )
-        else:
-            # Get context from kwargs
-            context = kwargs.get('context', {})
-            
-            # Process the last message
-            last_message = normalized_messages[-1]
-            message_content = last_message.text if hasattr(last_message, 'text') else str(last_message)
-            
-            # Build prompt with context
-            prompt = self._build_prompt(message_content, context)
-            
-            try:
-                # Call Azure OpenAI
-                response = await asyncio.to_thread(
-                    self.azure_client.chat.completions.create,
-                    model=self.model,
-                    messages=[
-                        {"role": "system", "content": self.system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens
-                )
-                
-                result_text = response.choices[0].message.content
-                
-            except Exception as e:
-                logger.error(f"AI processing failed", agent=self.agent_id, error=str(e))
-                result_text = f"AI error: {str(e)}"
-            
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text=result_text)]
-            )
-        
-        # Notify thread of new messages if provided
-        if thread:
-            await self._notify_thread_of_new_messages(thread, normalized_messages, response_message)
-        
-        return AgentRunResponse(messages=[response_message])
-    
-    async def run_stream(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AsyncIterable[AgentRunResponseUpdate]:
-        """Execute the agent and yield streaming response updates.
-        
-        This is the required method for Microsoft Agent Framework compatibility.
-        
-        Args:
-            messages: The message(s) to process
-            thread: The conversation thread (optional)
-            **kwargs: Additional keyword arguments
-            
-        Yields:
-            AgentRunResponseUpdate objects containing chunks of the response
-        """
-        # For now, implement non-streaming version by yielding complete response
-        # Future: Implement true streaming with Azure OpenAI streaming API
-        response = await self.run(messages, thread=thread, **kwargs)
-        
-        # Yield the complete response as a single update
-        for message in response.messages:
-            if message.contents:
-                for content in message.contents:
-                    if isinstance(content, TextContent):
-                        yield AgentRunResponseUpdate(
-                            contents=[content],
-                            role=Role.ASSISTANT
-                        )
-    
-    def _build_prompt(self, message: str, context: Dict[str, Any]) -> str:
-        """Build context-aware prompt."""
-        prompt_parts = [message]
-        for key, value in context.items():
-            if key not in ['task', 'agent_id'] and value:
-                prompt_parts.append(f"\n{key.replace('_', ' ').title()}: {value}")
-        return "\n".join(prompt_parts)
-    
-    async def process(self, message, context: Dict[str, Any] = None) -> str:
-        """Legacy method for YAML-based workflow compatibility."""
-        context = context or {}
-        
-        # Handle both string and AgentMessage object
-        if hasattr(message, 'content'):
-            # It's an AgentMessage object
-            task = message.content
-        else:
-            # It's a string
-            task = str(message)
-        
-        response = await self.run(messages=task, thread=None, context=context)
-        return response.messages[-1].text if response.messages else ""
+# Research agents are built on the GA ``Agent`` through ``ResearchRuntime`` (see ``setup_research_agents``).
+# The retired per-agent classes that called a raw API-key model client were removed.
+
+#: Shown to the model (and so to the reader) when a documents-only run has no web search results.
+_NO_WEB_CONTEXT = "No web search results are available for this run (the web search fallback is not enabled)."
+
+#: Registered research agents: (registry id, display name, description, model role, system prompt, max_tokens).
+#: The roles mirror ``maf_workflow.StageRoles`` so the code pipeline and the graph use the same model pools. The
+#: writer/editor budget (4000, which the shared reasoning-model rule floors/multiplies for gpt-5 class models) matches
+#: the graph's synthesizer/reviewer; the retired agents capped them at 2000, too small for a 3,000-6,000 word report.
+_RESEARCH_AGENT_SPECS = (
+    (
+        "planner",
+        "Research Planner",
+        "AI agent that creates comprehensive research plans",
+        ModelRole.PLANNER,
+        "You are an expert research planner. Create detailed, actionable research plans.",
+        2000,
+    ),
+    (
+        "writer",
+        "Report Writer",
+        "AI agent that writes research reports",
+        ModelRole.SYNTHESIZER,
+        "You are an expert research writer. Create clear, comprehensive reports.",
+        4000,
+    ),
+    (
+        "reviewer",
+        "Report Editor",
+        "AI agent that enhances and refines research reports",
+        ModelRole.SYNTHESIZER,
+        "You are an expert research editor. Your job is to take research content and enhance it - improve "
+        "clarity, fix formatting, ensure logical flow, add structure, but PRESERVE all the research findings "
+        "and content. Return the IMPROVED REPORT, not feedback on it.",
+        4000,
+    ),
+    (
+        "summarizer",
+        "Executive Summarizer",
+        "AI agent that extracts key insights and creates executive summary",
+        ModelRole.SPECIALIST,
+        "You are an expert at extracting key insights from research reports and creating compelling executive "
+        "summaries. Return a concise 2-3 paragraph executive summary of the KEY FINDINGS, not meta-commentary "
+        "about the report quality.",
+        2000,
+    ),
+)
 
 
-class TavilySearchAgent(BaseAgent):
-    """Research agent with Tavily web search capabilities (Microsoft Agent Framework compliant)."""
-    
-    def __init__(
-        self,
-        agent_id: str,
-        name: str,
-        description: str,
-        tavily_client: TavilyClient,
-        azure_client: AzureOpenAI,
-        model: str,
-        temperature: float = 0.7,
-        max_tokens: int = 2000
-    ):
-        # Initialize Microsoft Agent Framework's BaseAgent
-        super().__init__(name=name, description=description)
-        
-        # Store our custom attributes
-        self.agent_id = agent_id
-        self.tavily = tavily_client
-        self.azure_client = azure_client
-        self.model = model
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-    
-    async def run(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AgentRunResponse:
-        """Execute the agent and return a complete response.
-        
-        This is the required method for Microsoft Agent Framework compatibility.
-        
-        Args:
-            messages: The message(s) to process
-            thread: The conversation thread (optional)
-            **kwargs: Additional keyword arguments
-            
-        Returns:
-            AgentRunResponse containing the agent's reply
-        """
-        # Normalize input messages to a list
-        normalized_messages = self._normalize_messages(messages)
-        
-        if not normalized_messages:
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text="Hello! I'm a research agent with web search capabilities. What would you like me to research?")]
-            )
-        else:
-            # Get context from kwargs
-            context = kwargs.get('context', {})
-            
-            # Process the last message
-            last_message = normalized_messages[-1]
-            message_content = last_message.text if hasattr(last_message, 'text') else str(last_message)
-            
-            try:
-                # Use the message content as the task
-                task = message_content
-                
-                # Build search query - extract concise query from potentially long instructions
-                # Tavily has a 400 character limit, so we need to be smart about this
-                if len(task) > 350:
-                    # Use AI to extract the core search query from verbose instructions
-                    query_extraction_response = await asyncio.to_thread(
-                        self.azure_client.chat.completions.create,
-                        model=self.model,
-                        messages=[
-                            {"role": "system", "content": "Extract a concise search query (max 300 chars) from the user's research request. Return ONLY the search query, nothing else."},
-                            {"role": "user", "content": f"Extract search query from: {task[:800]}"}
-                        ],
-                        temperature=0.3,  # Lower temperature for extraction task
-                        max_tokens=100  # Short output for query extraction
-                    )
-                    search_query = query_extraction_response.choices[0].message.content.strip()
-                    # Safety check - if still too long, truncate intelligently
-                    if len(search_query) > 350:
-                        # Try to find the actual topic after common phrases
-                        for phrase in ["related to:", "regarding:", "about:", "on:"]:
-                            if phrase in search_query.lower():
-                                search_query = search_query.split(phrase, 1)[1].strip()
-                                break
-                        search_query = search_query[:350]
-                else:
-                    search_query = task.strip()
-                
-                if not search_query:
-                    raise ValueError("Empty search query")
-                
-                logger.info(f"🔍 Tavily search query ({len(search_query)} chars): {search_query[:100]}...")
-                
-                # Perform web search
-                search_results = await asyncio.to_thread(
-                    self.tavily.search,
-                    query=search_query,
-                    max_results=context.get('max_sources', 5)
-                )
-                
-                # Synthesize with AI
-                sources_text = "\n\n".join([
-                    f"Source: {r['title']}\nURL: {r['url']}\n{r['content']}"
-                    for r in search_results.get('results', [])
-                ])
-                
-                synthesis_prompt = f"""Based on the following web search results, {task}
+async def setup_research_agents(agent_registry: AgentRegistry, runtime: ResearchRuntime) -> None:
+    """Register the GA research agents (planner, writer, reviewer, summarizer) in the registry.
 
-Search Results:
-{sources_text}
-
-Provide a comprehensive, well-structured response."""
-                
-                response = await asyncio.to_thread(
-                    self.azure_client.chat.completions.create,
-                    model=self.model,
-                    messages=[
-                        {"role": "system", "content": "You are an expert researcher who synthesizes information from multiple sources."},
-                        {"role": "user", "content": synthesis_prompt}
-                    ],
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens
-                )
-                
-                result_text = response.choices[0].message.content
-                
-            except Exception as e:
-                logger.error(f"Research processing failed", agent=self.agent_id, error=str(e))
-                result_text = f"Research error: {str(e)}"
-            
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text=result_text)]
-            )
-        
-        # Notify thread of new messages if provided
-        if thread:
-            await self._notify_thread_of_new_messages(thread, normalized_messages, response_message)
-        
-        return AgentRunResponse(messages=[response_message])
-    
-    async def run_stream(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AsyncIterable[AgentRunResponseUpdate]:
-        """Execute the agent and yield streaming response updates.
-        
-        This is the required method for Microsoft Agent Framework compatibility.
-        
-        Args:
-            messages: The message(s) to process
-            thread: The conversation thread (optional)
-            **kwargs: Additional keyword arguments
-            
-        Yields:
-            AgentRunResponseUpdate objects containing chunks of the response
-        """
-        # For now, implement non-streaming version by yielding complete response
-        # Future: Implement true streaming with Azure OpenAI streaming API
-        response = await self.run(messages, thread=thread, **kwargs)
-        
-        # Yield the complete response as a single update
-        for message in response.messages:
-            if message.contents:
-                for content in message.contents:
-                    if isinstance(content, TextContent):
-                        yield AgentRunResponseUpdate(
-                            contents=[content],
-                            role=Role.ASSISTANT
-                        )
-    
-    async def process(self, message, context: Dict[str, Any] = None) -> str:
-        """Legacy method for YAML-based workflow compatibility."""
-        context = context or {}
-        
-        # Handle both string and AgentMessage object
-        if hasattr(message, 'content'):
-            # It's an AgentMessage object
-            task = message.content
-        else:
-            # It's a string
-            task = str(message)
-        
-        response = await self.run(messages=task, thread=None, context=context)
-        return response.messages[-1].text if response.messages else ""
-
-
-async def setup_research_agents(agent_registry: AgentRegistry, settings: Settings):
-    """Setup AI-powered research agents."""
+    They are built through :class:`ResearchRuntime`: keyless, routed through the APIM AI gateway, tagged with
+    their model role by the shared factory. There is no API-key client and no retired ``BaseAgent`` subclass.
+    Web research and document grounding are done by the workflow executors and by the code pipeline's
+    per-query loop with real Tavily / uploaded-document evidence, not by a registered agent.
+    """
     logger.info("Setting up research agents")
-    
-    # Get credentials from environment
-    azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
-    azure_api_key = os.getenv("AZURE_OPENAI_API_KEY")
-    azure_deployment = os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "chat4o")
-    tavily_api_key = os.getenv("TAVILY_API_KEY")
-    
-    if not all([azure_endpoint, azure_api_key]):
-        logger.warning("Azure OpenAI credentials not found, agents may not work properly")
-        return
-    
-    # Initialize clients
-    azure_client = AzureOpenAI(
-        azure_endpoint=azure_endpoint,
-        api_key=azure_api_key,
-        api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21")
-    )
-    
-    tavily_client = TavilyClient(api_key=tavily_api_key) if tavily_api_key else None
-    
-    # Register agents
-    try:
-        planner = AIResearchAgent(
-            agent_id="planner",
-            name="Research Planner",
-            description="AI agent that creates comprehensive research plans",
-            azure_client=azure_client,
-            model=azure_deployment,
-            system_prompt="You are an expert research planner. Create detailed, actionable research plans."
-        )
-        await agent_registry.register_agent("planner", planner)
-        logger.info("Registered agent", agent_id="planner")
-    except ValueError:
-        logger.info("Agent already registered", agent_id="planner")
-    
-    if tavily_client:
+
+    for agent_id, display_name, description, role, system_prompt, max_tokens in _RESEARCH_AGENT_SPECS:
         try:
-            researcher = TavilySearchAgent(
-                agent_id="researcher",
-                name="Web Researcher",
-                description="AI agent that performs web research",
-                tavily_client=tavily_client,
-                azure_client=azure_client,
-                model=azure_deployment
+            agent = runtime.build_agent(
+                role,
+                name=display_name,
+                instructions=system_prompt,
+                temperature=0.7,
+                max_tokens=max_tokens,
             )
-            await agent_registry.register_agent("researcher", researcher)
-            logger.info("Registered agent", agent_id="researcher")
+            await agent_registry.register_agent(agent_id, agent, tags=(role.value,), description=description)
+            logger.info("Registered agent", agent_id=agent_id)
         except ValueError:
-            logger.info("Agent already registered", agent_id="researcher")
-    
-    try:
-        writer = AIResearchAgent(
-            agent_id="writer",
-            name="Report Writer",
-            description="AI agent that writes research reports",
-            azure_client=azure_client,
-            model=azure_deployment,
-            system_prompt="You are an expert research writer. Create clear, comprehensive reports."
-        )
-        await agent_registry.register_agent("writer", writer)
-        logger.info("Registered agent", agent_id="writer")
-    except ValueError:
-        logger.info("Agent already registered", agent_id="writer")
-    
-    try:
-        reviewer = AIResearchAgent(
-            agent_id="reviewer",
-            name="Report Editor",
-            description="AI agent that enhances and refines research reports",
-            azure_client=azure_client,
-            model=azure_deployment,
-            system_prompt="You are an expert research editor. Your job is to take research content and enhance it - improve clarity, fix formatting, ensure logical flow, add structure, but PRESERVE all the research findings and content. Return the IMPROVED REPORT, not feedback on it."
-        )
-        await agent_registry.register_agent("reviewer", reviewer)
-        logger.info("Registered agent", agent_id="reviewer")
-    except ValueError:
-        logger.info("Agent already registered", agent_id="reviewer")
-    
-    try:
-        summarizer = AIResearchAgent(
-            agent_id="summarizer",
-            name="Executive Summarizer",
-            description="AI agent that extracts key insights and creates executive summary",
-            azure_client=azure_client,
-            model=azure_deployment,
-            system_prompt="You are an expert at extracting key insights from research reports and creating compelling executive summaries. Return a concise 2-3 paragraph executive summary of the KEY FINDINGS, not meta-commentary about the report quality."
-        )
-        await agent_registry.register_agent("summarizer", summarizer)
-        logger.info("Registered agent", agent_id="summarizer")
-    except ValueError:
-        logger.info("Agent already registered", agent_id="summarizer")
-    
+            logger.info("Agent already registered", agent_id=agent_id)
+
     logger.info("Research agents setup complete")
 
 
 async def execute_research_programmatically(
     agent_registry: AgentRegistry,
-    orchestrator_instance: MagenticOrchestrator,
+    orchestrator_instance: ResearchOrchestrator,
     execution_id: str,
     topic: str,
     depth: str,
@@ -665,7 +417,7 @@ async def execute_research_programmatically(
         document_sources = document_context_data.get("document_sources", [])
         has_documents = len(document_context) > 0
         logger.info(
-            f"📄 Research will include document context",
+            "Research will include document context",
             doc_words=document_context_data.get("document_stats", {}).get("total_words", 0),
             doc_pages=document_context_data.get("document_stats", {}).get("total_pages", 0)
         )
@@ -674,51 +426,40 @@ async def execute_research_programmatically(
         # ============================================================
         # PHASE 4: Model Selection by Depth
         # ============================================================
-        # Get optimal model configuration for this depth
-        from .services.azure_openai_deployment_service import get_deployment_service
-        from .services.model_config_service import ModelConfigService
-        
-        model_config = None
-        try:
-            subscription_id = os.getenv("AZURE_SUBSCRIPTION_ID")
-            resource_group = os.getenv("AZURE_AI_FOUNDRY_RESOURCE_GROUP")
-            endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "")
-            account_name = endpoint.split("//")[1].split(".")[0] if "//" in endpoint else ""
-            
-            if all([subscription_id, resource_group, account_name]):
-                async with get_deployment_service(subscription_id, resource_group, account_name) as service:
-                    summary = await service.get_deployments_summary()
-                    chat_models = summary.get("chat_models", [])
-                
-                config_service = ModelConfigService(available_deployments=chat_models)
-                model_config = config_service.get_model_config_for_depth(depth)
-                
-                logger.info(
-                    f"🤖 Model selected for {depth} depth: {model_config.model_name} "
-                    f"(deployment={model_config.deployment_name}, temp={model_config.temperature}, "
-                    f"tokens={model_config.max_tokens})"
-                )
-            else:
-                logger.warning("Azure deployment config incomplete, using defaults")
-        except Exception as e:
-            logger.warning(f"Failed to fetch model config, using defaults: {e}")
-        
-        # Fallback to default if model selection failed
-        if not model_config:
-            from .services.model_config_service import ModelConfig
-            model_config = ModelConfig(
-                deployment_name=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-4o"),
-                model_name="gpt-4o",
-                temperature=0.7 if depth == "exhaustive" else 0.5,
-                max_tokens=8000 if depth == "exhaustive" else 4000,
-                use_reasoning_model=False
-            )
-            logger.info(f"Using fallback model: {model_config.model_name}")
-        
+        # The selectable "deployments" are the accelerator's role aliases served through the APIM AI gateway
+        # (``ResearchRuntime.aliases``): no management-plane listing, no key.
+        if research_runtime is None:
+            raise ResearchConfigError("Model access is not configured: the research runtime is not initialised.")
+
+        config_service = ModelConfigService(available_deployments=_deployment_catalog())
+        model_config = config_service.get_model_config_for_depth(depth)
+        logger.info(
+            "Model selected for depth",
+            depth=depth,
+            model=model_config.model_name,
+            deployment=model_config.deployment_name,
+            temperature=model_config.temperature,
+            max_tokens=model_config.max_tokens,
+        )
+
         # Allow frontend to override model selection
         if model_deployment and model_deployment != model_config.deployment_name:
-            logger.info(f"🎯 User override: Using model deployment '{model_deployment}' instead of '{model_config.deployment_name}'")
+            logger.info(
+                "User override: using the selected model deployment",
+                selected=model_deployment,
+                default=model_config.deployment_name,
+            )
             model_config.deployment_name = model_deployment
+
+        # Fail fast, before any model call, when there is nothing to ground the research in: uploaded documents
+        # and/or the real (optional) Tavily web fallback. The run never answers from model memory alone.
+        web_available = bool(tavily_service and tavily_service.available)
+        if not has_documents and not web_available:
+            reason = tavily_service.unavailable_reason if tavily_service is not None else "no web search service is configured"
+            raise maf_workflow.ResearchEvidenceError(
+                "No evidence source is available for this research run: upload documents, or enable the "
+                f"web search fallback ({reason})."
+            )
         
         # Get depth configuration
         depth_config = DEPTH_CONFIGS.get(depth, DEPTH_CONFIGS["comprehensive"])
@@ -730,7 +471,6 @@ async def execute_research_programmatically(
         
         # Get depth-specific prompts
         planner_prompt_template = DEPTH_PROMPTS[depth]["planner"]
-        researcher_instructions = DEPTH_PROMPTS[depth]["researcher"]
         writer_instructions = DEPTH_PROMPTS[depth]["writer"]
         
         # Leverage local MAF patterns
@@ -801,22 +541,12 @@ async def execute_research_programmatically(
         
         # Phase 2: Multi-Query Research Execution (Deep Research Pattern)
         logger.info("Code-based execution: Phase 2 - Multi-Query Deep Research")
-        logger.info("deep_research_start", phase=2, depth=depth, max_sources=max_sources)
+        logger.info("deep_research_start", phase=2, depth=depth, max_sources=max_sources, web_search=web_available)
         
-        # Initialize Tavily search service
-        tavily_api_key = os.getenv("TAVILY_API_KEY")
-        if not tavily_api_key:
-            raise ValueError("TAVILY_API_KEY environment variable not set")
-        
-        tavily_service = TavilySearchService(api_key=tavily_api_key)
-        
-        # Initialize Azure OpenAI client for multi-pass refinement and advanced features
-        azure_client = AzureOpenAI(
-            api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-            api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-02-15-preview"),
-            azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT")
-        )
-        
+        # Evidence for this phase: the real Tavily fallback (only when it is configured and permitted) and/or the
+        # uploaded documents. ``tavily_service`` is the application-wide service; there is no per-run client and
+        # no API key is read here.
+
         # Calculate queries per aspect based on depth
         # Total sources = queries_per_aspect * results_per_query * num_aspects
         # Example: exhaustive (50 sources) = 5 queries * 2 results * 5 aspects = 50 sources
@@ -853,7 +583,13 @@ async def execute_research_programmatically(
         # Generate queries for each aspect using AI
         async def generate_queries_for_aspect(aspect_key: str, aspect_title: str, aspect_description: str):
             """Generate multiple search queries for a research aspect."""
-            logger.info(f"Generating queries for aspect: {aspect_key}")
+            logger.info("Generating queries for aspect", aspect=aspect_key)
+
+            fallback_queries = [topic + " " + aspect_title]
+            if not web_available:
+                # Documents-only run: there is nothing to search, so one focused pass per aspect over the uploaded
+                # documents replaces the web-query fan-out (and its model call).
+                return (aspect_key, aspect_title, fallback_queries)
             
             query_generation_prompt = f"""Generate {queries_per_aspect} specific, focused search queries to research the following aspect of "{topic}":
 
@@ -870,33 +606,27 @@ Example format:
 ["query 1", "query 2"]
 """
             
-            # NOTE: Use the outer azure_client and model_config from execute_research_programmatically scope
-            
-            response = await asyncio.to_thread(
-                azure_client.chat.completions.create,
-                model=model_config.deployment_name,
-                messages=[
-                    {"role": "system", "content": "You are a research query generator. Return only valid JSON."},
-                    {"role": "user", "content": query_generation_prompt}
-                ],
+            # NOTE: Use the outer research_runtime and model_config from execute_research_programmatically scope
+            queries_text = await research_runtime.ask(
+                research_runtime.role_for_deployment(model_config.deployment_name),
+                name="Query Generator",
+                instructions="You are a research query generator. Return only valid JSON.",
+                prompt=query_generation_prompt,
+                purpose="Generate search queries",
                 temperature=model_config.temperature,
-                max_tokens=500  # Keep lower for query generation
+                max_tokens=500,  # Keep lower for query generation
             )
             
-            queries_text = response.choices[0].message.content.strip()
-            
-            # Parse JSON
+            # Parse JSON (tolerates code fences / surrounding prose)
             try:
-                if "```json" in queries_text:
-                    queries_text = queries_text.split("```json")[1].split("```")[0].strip()
-                elif "```" in queries_text:
-                    queries_text = queries_text.split("```")[1].split("```")[0].strip()
-                
-                queries = json.loads(queries_text)
-                if not isinstance(queries, list):
-                    queries = [topic + " " + aspect_title]
-            except:
-                queries = [topic + " " + aspect_title]
+                queries = parse_json_value(queries_text)
+            except ValueError:
+                queries = None
+            if not isinstance(queries, list):
+                queries = fallback_queries
+            queries = [str(q).strip() for q in queries if isinstance(q, (str, int, float)) and str(q).strip()]
+            if not queries:
+                queries = fallback_queries
             
             return (aspect_key, aspect_title, queries[:queries_per_aspect])
         
@@ -908,10 +638,11 @@ Example format:
         
         # Execute searches and aggregate findings
         aggregated_findings = {}
+        research_warnings: List[str] = []
         
         for aspect_data in all_aspect_queries:
             if isinstance(aspect_data, Exception):
-                logger.error("Query generation failed", error=str(aspect_data))
+                logger.error("Query generation failed", error_type=type(aspect_data).__name__)
                 continue
             
             aspect_key, aspect_title, queries = aspect_data
@@ -922,17 +653,29 @@ Example format:
             
             for query_idx, query in enumerate(queries):
                 try:
-                    # Perform Tavily search
-                    search_results = await tavily_service.search_and_format(
-                        query=query,
-                        research_goal=aspect_title,
-                        max_results=results_per_query
-                    )
+                    # Real Tavily search when the web fallback is available; otherwise an explicit note (the uploaded
+                    # documents below are then the only evidence) - never a canned or replayed result.
+                    if web_available:
+                        search_results = await tavily_service.search_and_format(
+                            query=query,
+                            research_goal=aspect_title,
+                            max_results=results_per_query
+                        )
+                        context = search_results["context"]
+                        sources = search_results["sources"]
+                    else:
+                        context = _NO_WEB_CONTEXT
+                        sources = []
+
+                    if not sources and not has_documents:
+                        # Nothing was retrieved and there are no uploaded documents: skip the query instead of asking
+                        # the model to answer without evidence (the graph engine applies the same rule).
+                        research_warnings.append(
+                            f"{aspect_key}: query {query_idx + 1} produced no evidence and was skipped"
+                        )
+                        continue
                     
-                    context = search_results["context"]
-                    sources = search_results["sources"]
-                    
-                    logger.info(f"📚 Search returned {len(sources)} sources for query: {query[:50]}...")
+                    logger.info("Search returned sources", sources_count=len(sources), query_chars=len(query))
                     
                     # Combine web search context with document context
                     combined_context = context
@@ -946,7 +689,7 @@ Example format:
 ## Web Search Results
 
 {context}"""
-                        logger.info(f"📄 Combined document and web context for query")
+                        logger.info("📄 Combined document and web context for query")
                     
                     # Create synthesis prompt (with Chain-of-Thought for exhaustive)
                     if depth == "exhaustive":
@@ -958,7 +701,7 @@ Example format:
                             context=combined_context,  # Use combined context
                             prompt_type="synthesis"
                         )
-                        logger.info(f"🧠 Using Chain-of-Thought prompting for query: {query[:50]}...")
+                        logger.info("Using Chain-of-Thought prompting for query", aspect=aspect_key)
                     else:
                         # Standard synthesis for other depths
                         source_types = "web search results"
@@ -974,31 +717,31 @@ Example format:
 Extract key learnings and insights. Be concise but information-dense.
 Include citations using [1], [2] format from the context above.
 Focus on factual information, metrics, and specific details.
-{f"Pay special attention to insights from uploaded documents." if has_documents else ""}"""
+{"Pay special attention to insights from uploaded documents." if has_documents else ""}"""
                     
-                    # NOTE: Use the outer azure_client and model_config from execute_research_programmatically scope
+                    # NOTE: Use the outer research_runtime and model_config from execute_research_programmatically scope
                     
                     # Synthesize findings
-                    synthesis_response = await asyncio.to_thread(
-                        azure_client.chat.completions.create,
-                        model=model_config.deployment_name,
-                        messages=[
-                            {"role": "system", "content": "You are an expert researcher who synthesizes information from sources with proper citations."},
-                            {"role": "user", "content": synthesis_prompt}
-                        ],
+                    findings = await research_runtime.ask(
+                        research_runtime.role_for_deployment(model_config.deployment_name),
+                        name="Research Synthesizer",
+                        instructions="You are an expert researcher who synthesizes information from sources with proper citations.",
+                        prompt=synthesis_prompt,
+                        purpose="Synthesize research findings",
                         temperature=model_config.temperature,
-                        max_tokens=model_config.max_tokens
+                        max_tokens=model_config.max_tokens,
                     )
                     
-                    findings = synthesis_response.choices[0].message.content
                     aspect_findings.append(f"Query: {query}\n{findings}")
                     aspect_sources.extend(sources)
                     
-                    logger.info(f"✅ Query {query_idx+1}/{len(queries)} completed", sources_count=len(sources))
+                    logger.info("Query completed", query_index=query_idx + 1, query_count=len(queries), sources_count=len(sources))
                     
                 except Exception as e:
-                    logger.error(f"Search failed for query: {query}", error=str(e))
-                    aspect_findings.append(f"Query: {query}\nError: {str(e)}")
+                    # Content-free: only the failure type is logged/recorded (never the query, the sources or the
+                    # service payload), and a failed query contributes no pseudo-evidence to the report.
+                    logger.error("Research query failed", aspect=aspect_key, query_index=query_idx + 1, error_type=type(e).__name__)
+                    research_warnings.append(f"{aspect_key}: query {query_idx + 1} failed ({type(e).__name__})")
             
             # Aggregate findings for this aspect
             aggregated_findings[aspect_key] = {
@@ -1012,6 +755,14 @@ Focus on factual information, metrics, and specific details.
                        total_sources=len(aspect_sources),
                        aspect_sources_details=f"{len(aspect_sources)} sources collected")
         
+        # Nothing was learned (every aspect or query failed): stop here instead of asking the writer to invent a report.
+        if not any(data["findings"].strip() for data in aggregated_findings.values()):
+            raise maf_workflow.ResearchEvidenceError(
+                "No research findings could be produced for any research aspect"
+            )
+        if research_warnings:
+            results["research_warnings"] = research_warnings
+
         # Store aggregated findings in results
         for key, data in aggregated_findings.items():
             results[key] = data["findings"]
@@ -1057,13 +808,14 @@ Focus on factual information, metrics, and specific details.
         
         logger.info(f"📚 Total sources collected from all aspects: {len(all_sources)}")
         
-        # Deduplicate sources by URL
+        # Deduplicate sources by URL (normalised to plain dicts: JSON-safe and uniform for validation and export)
         unique_sources = []
         seen_urls = set()
         for source in all_sources:
-            source_url = source.url if hasattr(source, 'url') else source.get('url', '')
+            normalized_source = ensure_source_dict(source)
+            source_url = normalized_source.get("url", "")
             if source_url and source_url not in seen_urls:
-                unique_sources.append(source)
+                unique_sources.append(normalized_source)
                 seen_urls.add(source_url)
         
         logger.info(f"🔗 After deduplication: {len(unique_sources)} unique sources")
@@ -1095,8 +847,8 @@ Focus on factual information, metrics, and specific details.
                     iteration=iteration,
                     previous_findings=current_findings,
                     previous_sources=iteration_sources,
-                    azure_client=azure_client,
-                    model=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "chat4o")
+                    runtime=research_runtime,
+                    model=model_config.deployment_name
                 )
                 
                 iteration_findings.append({
@@ -1112,7 +864,7 @@ Focus on factual information, metrics, and specific details.
                 
                 # Extract recommended queries from gap analysis
                 gap_text = gap_analysis_result["gap_analysis"]
-                if "RECOMMENDED_QUERIES:" in gap_text:
+                if web_available and "RECOMMENDED_QUERIES:" in gap_text:
                     # Simple extraction - in production would use more robust parsing
                     queries_section = gap_text.split("RECOMMENDED_QUERIES:")[1]
                     if "SOURCE_QUALITY_NEEDS:" in queries_section:
@@ -1131,14 +883,17 @@ Focus on factual information, metrics, and specific details.
                     for gap_query in gap_queries:
                         if gap_query:
                             try:
-                                gap_search_results, gap_sources = await tavily_service.search_and_format(
+                                # ``search_and_format`` returns a dict (context, sources, ...), not a tuple
+                                gap_result = await tavily_service.search_and_format(
                                     gap_query,
+                                    research_goal="Gap filling",
                                     max_results=3
                                 )
+                                gap_sources = gap_result["sources"]
                                 iteration_sources.extend(gap_sources)
-                                logger.info(f"  Gap search: {gap_query[:50]}... → {len(gap_sources)} sources")
+                                logger.info("Gap search completed", query_chars=len(gap_query), sources_count=len(gap_sources))
                             except Exception as e:
-                                logger.error(f"Gap search failed", query=gap_query, error=str(e))
+                                logger.error("Gap search failed", query_chars=len(gap_query), error_type=type(e).__name__)
                 
                 # Update progress
                 if execution_id in active_executions:
@@ -1149,9 +904,10 @@ Focus on factual information, metrics, and specific details.
             unique_iteration_sources = []
             seen_urls = set()
             for source in iteration_sources:
-                source_url = source.url if hasattr(source, 'url') else source.get('url', '')
+                normalized_source = ensure_source_dict(source)
+                source_url = normalized_source.get("url", "")
                 if source_url and source_url not in seen_urls:
-                    unique_iteration_sources.append(source)
+                    unique_iteration_sources.append(normalized_source)
                     seen_urls.add(source_url)
             
             # Replace unique_sources with refined sources
@@ -1162,7 +918,7 @@ Focus on factual information, metrics, and specific details.
             results["total_iterations"] = num_iterations
             
             logger.info(
-                f"✅ Multi-pass refinement completed",
+                "✅ Multi-pass refinement completed",
                 iterations=num_iterations - 1,
                 final_sources=len(unique_sources)
             )
@@ -1173,21 +929,26 @@ Focus on factual information, metrics, and specific details.
                     f"Multi-pass Refinement ({num_iterations-1} iterations, {len(unique_sources)} total sources)"
                 )
         
-        # Format sources list
-            if source_url and source_url not in seen_urls:
-                unique_sources.append(source)
-                seen_urls.add(source_url)
-        
-        logger.info(f"🔗 After deduplication: {len(unique_sources)} unique sources")
+        # Report sources = the retrieved web sources plus the uploaded documents provided as evidence. A documents-only
+        # run therefore still ends with a real, source-linked list; nothing is invented (entries come only from what was
+        # actually retrieved or uploaded), and uploaded-document text is never copied into the run record.
+        report_sources: List[Dict[str, Any]] = [
+            {**maf_workflow.public_source(source), "content": source.get("content", "")}
+            for source in unique_sources
+        ]
+        if has_documents:
+            report_sources.extend(
+                {**maf_workflow.public_source(source), "content": ""}
+                for source in ensure_sources_dict(document_sources)
+            )
         
         # Format sources list
         sources_list = "\n".join([
-            f"[{idx+1}] {source.title if hasattr(source, 'title') else source.get('title', 'Untitled')}\n    {source.url if hasattr(source, 'url') else source.get('url', '')}"
-            for idx, source in enumerate(unique_sources)
+            f"[{idx+1}] {source['title']}\n    {source['url']}"
+            for idx, source in enumerate(report_sources)
         ])
         
-        logger.info(f"📝 Formatted {len(unique_sources)} sources for context")
-        logger.info(f"📄 Sources list preview (first 500 chars): {sources_list[:500]}...")
+        logger.info(f"📝 Formatted {len(report_sources)} sources for context")
         
         comprehensive_context = f"""Research Topic: {topic}
 
@@ -1200,7 +961,7 @@ Research Plan:
 Research Findings:
 {"".join(research_sections)}
 
-Sources ({len(unique_sources)} total):
+Sources ({len(report_sources)} total):
 {sources_list}
 
 ==============================================
@@ -1221,7 +982,7 @@ CRITICAL REQUIREMENTS:
 
 MANDATORY SOURCES SECTION:
 You MUST include a complete "## Sources" or "## References" section at the END of your report.
-List ALL {len(unique_sources)} sources provided above using this exact format:
+List ALL {len(report_sources)} sources provided above using this exact format:
 
 ## Sources
 
@@ -1231,7 +992,7 @@ List ALL {len(unique_sources)} sources provided above using this exact format:
 [2] Source Title  
     URL
 
-(etc. for all {len(unique_sources)} sources)
+(etc. for all {len(report_sources)} sources)
 
 DO NOT skip the sources section. It is MANDATORY.
 
@@ -1246,7 +1007,7 @@ INSTRUCTIONS FOR SUMMARIZER AGENT:
 Extract and present the key findings from the research report in a concise executive summary.
 Return the SUMMARY OF FINDINGS, not an evaluation of report quality."""
         
-        logger.info(f"📤 Sending context to agents with {len(unique_sources)} sources in Sources section")
+        logger.info(f"📤 Sending context to agents with {len(report_sources)} sources in Sources section")
         logger.info(f"📊 Context length: {len(comprehensive_context)} characters")
         
         logger.info("🚀 Executing sequential synthesis pipeline (writer → reviewer → summarizer)...")
@@ -1266,40 +1027,39 @@ Return the SUMMARY OF FINDINGS, not an evaluation of report quality."""
         if final_context and final_context.result:
             logger.info(f"Final context result structure: {final_context.result.keys() if isinstance(final_context.result, dict) else type(final_context.result)}")
             
-            # Log the full result for debugging
+            # Log the structure only (never the generated report content)
             logger.info(f"📋 Full final_context.result keys: {list(final_context.result.keys()) if isinstance(final_context.result, dict) else 'Not a dict'}")
             if isinstance(final_context.result, dict) and "results" in final_context.result:
                 logger.info(f"📋 Number of agent responses: {len(final_context.result['results'])}")
                 for idx, resp in enumerate(final_context.result["results"]):
                     agent_name = resp.get("agent", f"agent_{idx}")
                     content_length = len(resp.get("content", ""))
-                    content_preview = resp.get("content", "")[:200]
-                    logger.info(f"  Agent {idx} ({agent_name}): {content_length} chars - Preview: {content_preview}...")
+                    logger.info(f"  Agent {idx} ({agent_name}): {content_length} chars")
             
             # Priority: Use individual agent results (more granular)
             if "results" in final_context.result:
                 responses = final_context.result["results"]
                 logger.info(f"Got {len(responses)} responses from final phases")
                 
-                # Extract individual agent responses
-                if len(responses) >= 1:
-                    writer_output = responses[0].get("content", "")
-                    if writer_output:
-                        results["draft_report"] = writer_output
-                        logger.info(f"📝 Writer output: {len(writer_output)} characters")
+                # Extract the individual agent responses BY AGENT ID: the orchestrator drops blank outputs, so a
+                # position-based lookup could hand the editor's slot to the summariser's text.
+                outputs = {resp.get("agent"): resp.get("content", "") for resp in responses}
                 
-                if len(responses) >= 2:
-                    reviewer_output = responses[1].get("content", "")
-                    if reviewer_output:
-                        # Reviewer enhances the report, this should be the final version
-                        results["final_report"] = reviewer_output
-                        logger.info(f"✨ Reviewer output (final): {len(reviewer_output)} characters")
+                writer_output = outputs.get("writer", "")
+                if writer_output:
+                    results["draft_report"] = writer_output
+                    logger.info(f"📝 Writer output: {len(writer_output)} characters")
                 
-                if len(responses) >= 3:
-                    summarizer_output = responses[2].get("content", "")
-                    if summarizer_output:
-                        results["executive_summary"] = summarizer_output
-                        logger.info(f"📊 Summarizer output: {len(summarizer_output)} characters")
+                reviewer_output = outputs.get("reviewer", "")
+                if reviewer_output:
+                    # Reviewer enhances the report, this should be the final version
+                    results["final_report"] = reviewer_output
+                    logger.info(f"✨ Reviewer output (final): {len(reviewer_output)} characters")
+
+                summarizer_output = outputs.get("summarizer", "")
+                if summarizer_output:
+                    results["executive_summary"] = summarizer_output
+                    logger.info(f"📊 Summarizer output: {len(summarizer_output)} characters")
                 
                 # If reviewer didn't produce output, use writer's draft as final
                 if "final_report" not in results and "draft_report" in results:
@@ -1322,7 +1082,20 @@ Return the SUMMARY OF FINDINGS, not an evaluation of report quality."""
             else:
                 logger.warning(f"⚠️ No 'results' or 'summary' key in final_context.result. Keys: {final_context.result.keys()}")
         else:
-            logger.warning(f"⚠️ Final context or result is None")
+            logger.warning("⚠️ Final context or result is None")
+
+        # No report is a failure, never a blank or canned report.
+        if not (results.get("final_report") or "").strip():
+            raise ResearchModelError("The writer/editor pipeline produced no report")
+
+        def _guarantee_sources(report_key: str) -> None:
+            """Keep the report source-linked: rebuild the Sources section from the real sources if a pass dropped it."""
+            text = results.get(report_key)
+            if text and report_sources:
+                results[report_key], _ = maf_workflow.ensure_sources_section(text, report_sources)
+
+        _guarantee_sources("draft_report")
+        _guarantee_sources("final_report")
         
         # Update progress: All phases complete
         if execution_id in active_executions:
@@ -1355,53 +1128,45 @@ Return the SUMMARY OF FINDINGS, not an evaluation of report quality."""
                     
                     # Step 1: Critique the current draft
                     critique_prompt = prompting_service.get_critique_prompt(final_report)
+                    refinement_role = research_runtime.role_for_deployment(model_config.deployment_name)
                     
-                    critique_response = await asyncio.to_thread(
-                        azure_client.chat.completions.create,
-                        model=model_config.deployment_name,
-                        messages=[
-                            {"role": "system", "content": "You are an expert research critic providing detailed, constructive feedback."},
-                            {"role": "user", "content": critique_prompt}
-                        ],
+                    critique = await research_runtime.ask(
+                        refinement_role,
+                        name="Research Critic",
+                        instructions="You are an expert research critic providing detailed, constructive feedback.",
+                        prompt=critique_prompt,
+                        purpose="Critique the research report",
                         temperature=model_config.temperature,
-                        max_tokens=model_config.max_tokens // 2  # Use half tokens for critique
+                        max_tokens=model_config.max_tokens // 2,  # Use half tokens for critique
                     )
-                    
-                    critique = critique_response.choices[0].message.content
                     logger.info(f"📝 Critique generated: {len(critique)} characters")
                     
                     # Step 2: Generate improvement suggestions
                     improvement_prompt = prompting_service.get_improvement_prompt(final_report, critique)
                     
-                    improvement_response = await asyncio.to_thread(
-                        azure_client.chat.completions.create,
-                        model=model_config.deployment_name,
-                        messages=[
-                            {"role": "system", "content": "You are a research improvement strategist providing actionable enhancement plans."},
-                            {"role": "user", "content": improvement_prompt}
-                        ],
+                    improvements = await research_runtime.ask(
+                        refinement_role,
+                        name="Research Improvement Strategist",
+                        instructions="You are a research improvement strategist providing actionable enhancement plans.",
+                        prompt=improvement_prompt,
+                        purpose="Plan research report improvements",
                         temperature=model_config.temperature,
-                        max_tokens=model_config.max_tokens // 2
+                        max_tokens=model_config.max_tokens // 2,
                     )
-                    
-                    improvements = improvement_response.choices[0].message.content
                     logger.info(f"💡 Improvements suggested: {len(improvements)} characters")
                     
                     # Step 3: Revise the draft
                     revision_prompt = prompting_service.get_revision_prompt(final_report, improvements)
                     
-                    revision_response = await asyncio.to_thread(
-                        azure_client.chat.completions.create,
-                        model=model_config.deployment_name,
-                        messages=[
-                            {"role": "system", "content": "You are an expert research writer revising drafts based on improvement plans."},
-                            {"role": "user", "content": revision_prompt}
-                        ],
+                    revised_report = await research_runtime.ask(
+                        refinement_role,
+                        name="Research Reviser",
+                        instructions="You are an expert research writer revising drafts based on improvement plans.",
+                        prompt=revision_prompt,
+                        purpose="Revise the research report",
                         temperature=model_config.temperature,
-                        max_tokens=model_config.max_tokens
+                        max_tokens=model_config.max_tokens,
                     )
-                    
-                    revised_report = revision_response.choices[0].message.content
                     
                     # Quality check: Only use revision if it's substantive
                     if revised_report and len(revised_report) > len(final_report) * 0.8:
@@ -1414,9 +1179,10 @@ Return the SUMMARY OF FINDINGS, not an evaluation of report quality."""
                             "revised_length": len(revised_report)
                         }
                     else:
-                        logger.warning(f"⚠️ Revision rejected (too short or empty)")
+                        logger.warning("⚠️ Revision rejected (too short or empty)")
                 
                 logger.info(f"✅ Self-Refinement Complete: Final report length = {len(final_report)} characters")
+                _guarantee_sources("final_report")
         
         # ============================================================
         # VALIDATION: Research Quality Assessment
@@ -1437,7 +1203,7 @@ Return the SUMMARY OF FINDINGS, not an evaluation of report quality."""
                 validation_result = await validator.validate_research_quality(
                     report=final_report,
                     depth=depth,
-                    sources=unique_sources,
+                    sources=report_sources,
                     metadata={
                         "research_aspects": depth_config.get("research_aspects", 0),
                         "max_sources": depth_config.get("max_sources", 0)
@@ -1503,9 +1269,9 @@ Return the SUMMARY OF FINDINGS, not an evaluation of report quality."""
 ## Current Report:
 {final_report}
 
-## Available Sources ({len(unique_sources)}):
-{chr(10).join([f"- [{s.get('title', 'Untitled')}]({s.get('url', 'No URL')}) - {s.get('source_type', 'Unknown type')}" for s in unique_sources[:10]])}
-{'... and ' + str(len(unique_sources) - 10) + ' more sources' if len(unique_sources) > 10 else ''}
+## Available Sources ({len(report_sources)}):
+{chr(10).join([f"- [{s.get('title', 'Untitled')}]({s.get('url', 'No URL')}) - {s.get('source_type', 'Unknown type')}" for s in report_sources[:10]])}
+{'... and ' + str(len(report_sources) - 10) + ' more sources' if len(report_sources) > 10 else ''}
 
 ## Instructions:
 Please refine the research report to address the above issues. Focus on:
@@ -1520,17 +1286,9 @@ Provide an improved version that maintains accuracy while addressing validation 
                         
                         # Create refinement agent (enhance reviewer capabilities)
                         try:
-                            refinement_result = await orchestrator.execute_agent(
+                            refinement_result = await orchestrator_instance.execute_agent(
                                 agent_name="reviewer",
                                 input_message=refinement_context,
-                                context={
-                                    "task_type": "research_refinement",
-                                    "depth": depth,
-                                    "refinement_pass": refinement_pass,
-                                    "validation_issues": validation_result.issues,
-                                    "current_report": final_report,
-                                    "sources": unique_sources
-                                },
                                 execution_id=execution_id
                             )
                             
@@ -1545,7 +1303,7 @@ Provide an improved version that maintains accuracy while addressing validation 
                                 validation_result = await validator.validate_research_quality(
                                     report=refined_report,
                                     depth=depth,
-                                    sources=unique_sources,
+                                    sources=report_sources,
                                     metadata={
                                         "research_aspects": depth_config.get("research_aspects", 0),
                                         "max_sources": depth_config.get("max_sources", 0),
@@ -1577,7 +1335,7 @@ Provide an improved version that maintains accuracy while addressing validation 
                                 break
                                 
                         except Exception as e:
-                            logger.error(f"❌ Refinement pass {refinement_pass} failed", error=str(e))
+                            logger.error("Refinement pass failed", refinement_pass=refinement_pass, error_type=type(e).__name__)
                             break
                     
                     # Log final refinement status
@@ -1590,6 +1348,9 @@ Provide an improved version that maintains accuracy while addressing validation 
                                       final_score=f"{validation_result.score:.2f}",
                                       passes_used=refinement_pass)
         
+        # A refinement pass may have dropped the Sources section; rebuild it from the real sources if so.
+        _guarantee_sources("final_report")
+
         # ============================================================
         # EXHAUSTIVE MODE: Multi-Perspective Analysis & Fact-Checking
         # ============================================================
@@ -1608,8 +1369,8 @@ Provide an improved version that maintains accuracy while addressing validation 
                 # Run multi-perspective analysis
                 perspectives = await multi_perspective_analysis(
                     report=final_report,
-                    azure_client=azure_client,
-                    model=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "chat4o")
+                    runtime=research_runtime,
+                    model=model_config.deployment_name
                 )
                 
                 results["multi_perspective_analysis"] = perspectives
@@ -1628,13 +1389,14 @@ Provide an improved version that maintains accuracy while addressing validation 
             final_report = results.get("final_report", results.get("draft_report", ""))
             
             if final_report:
-                # Run fact-checking
+                # Run fact-checking (a model assessment of the report against the collected sources, see
+                # ``advanced_research.fact_check_claims``; Tavily is only used when the web fallback is available)
                 fact_check_results = await fact_check_claims(
                     report=final_report,
-                    sources=unique_sources,
-                    azure_client=azure_client,
-                    model=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "chat4o"),
-                    tavily_search_service=tavily_service
+                    sources=report_sources,
+                    runtime=research_runtime,
+                    model=model_config.deployment_name,
+                    tavily_search_service=tavily_service if web_available else None
                 )
                 
                 results["fact_check"] = fact_check_results
@@ -1675,78 +1437,111 @@ Provide an improved version that maintains accuracy while addressing validation 
             
             active_executions[execution_id]["completed_tasks"] = completed_tasks
         
-        # Store sources in results for API response (convert Source objects to dicts)
+        # Store sources in results for API response (plain dicts: JSON-safe, source-linked; web + uploaded documents)
         results["sources"] = [
             {
-                "title": source.title if hasattr(source, 'title') else source.get('title', 'Untitled'),
-                "url": source.url if hasattr(source, 'url') else source.get('url', ''),
-                "content": source.content if hasattr(source, 'content') else source.get('content', '')
+                "title": source["title"],
+                "url": source["url"],
+                "source_type": source["source_type"],
+                "content": source["content"]
             }
-            for source in unique_sources
+            for source in report_sources
         ]
-        results["sources_count"] = len(unique_sources)
+        results["sources_count"] = len(report_sources)
         
         logger.info("Code-based execution completed successfully using framework patterns", 
-                   total_sources=len(unique_sources))
+                   total_sources=len(report_sources))
         return results
         
     except Exception as e:
-        logger.error(f"Code-based execution failed", error=str(e))
+        logger.error("Code-based execution failed", error_type=type(e).__name__)
         raise
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifecycle management for the application."""
-    global workflow_engine, agent_registry, orchestrator
+    """Lifecycle management for the application.
+
+    Everything is keyless: model traffic goes through the APIM AI gateway and Cosmos DB, Blob Storage and
+    Document Intelligence use the shared Entra credential. A service that is not configured disables that
+    feature with an explicit error; nothing is substituted for it.
+    """
+    global agent_registry, orchestrator, research_runtime, tavily_service, repository
     global file_handler, doc_intelligence, doc_research_service
     
     # Startup
     logger.info("Starting Deep Research Backend API")
     
-    # Initialize framework components
+    # Shared telemetry initialiser (idempotent). A sensitive-data guard error aborts start-up on purpose.
+    init_observability(app)
+
     settings = Settings()
-    agent_registry = AgentRegistry(settings)
-    observability = ObservabilityService(settings)
-    await observability.initialize()
-    mcp_client = MCPClient(settings)
-    orchestrator = MagenticOrchestrator(settings, agent_registry=agent_registry, observability=observability)
-    
-    # Initialize workflow engine
-    workflow_engine = WorkflowEngine(
-        settings=settings,
-        agent_registry=agent_registry,
-        observability=observability,
-        mcp_client=mcp_client
-    )
-    
-    # Initialize file handling services
-    try:
-        file_handler = FileHandler(
-            azure_tenant_id=os.getenv("AZURE_TENANT_ID"),
-            azure_client_id=os.getenv("AZURE_CLIENT_ID"),
-            azure_client_secret=os.getenv("AZURE_CLIENT_SECRET"),
-            azure_blob_storage_name=os.getenv("AZURE_BLOB_STORAGE_NAME"),
-            azure_storage_container=os.getenv("AZURE_STORAGE_CONTAINER", "research-documents"),
-            upload_directory=str(backend_dir / "uploads"),
-            data_directory=str(backend_dir / "data")
+    shared_credential = None
+
+    # State: keyless Cosmos through the shared store (containers are provisioned by infrastructure, never here)
+    if settings.cosmos_endpoint:
+        repository = ResearchRepository(
+            endpoint=settings.cosmos_endpoint,
+            state_database=settings.state_database,
+            state_container=settings.state_container,
+            legacy_database=settings.legacy_database if settings.legacy_cosmos_configured else None,
+            legacy_container=settings.legacy_container if settings.legacy_cosmos_configured else None,
+            client_id=settings.azure_client_id,
         )
-        await file_handler.initialize()
+        try:
+            await repository.initialize()
+        except Exception as e:
+            # The repository retries lazily on first use; until then persistence-backed routes answer 503.
+            logger.warning("Research state is not reachable at start-up", error_type=type(e).__name__)
+    else:
+        repository = None
+        logger.warning("COSMOSDB_ENDPOINT is not configured; research history and documents are unavailable")
+    app.state.research_repository = repository
+
+    # Models: GA agents over the shared factory (keyless Entra -> APIM AI gateway)
+    try:
+        research_runtime = ResearchRuntime.from_settings(settings)
+        logger.info("Research runtime initialized", via_apim=research_runtime.via_apim)
+    except Exception as e:
+        research_runtime = None
+        logger.error("Research runtime is not available", error_type=type(e).__name__)
+
+    # Agents and orchestration: one engine (GA builders); there is no declarative YAML engine
+    agent_registry = AgentRegistry(settings)
+    orchestrator = ResearchOrchestrator(settings, agent_registry=agent_registry)
+    if research_runtime is not None:
+        await setup_research_agents(agent_registry, research_runtime)
+    
+    # Web search: optional and explicit. When it is not enabled research runs on the uploaded documents.
+    tavily_service = TavilySearchService(api_key=settings.tavily_api_key)
+    logger.info("Web search fallback status", enabled=tavily_service.available)
+    
+    # File handling services (keyless Blob Storage + managed Document Intelligence)
+    handler: Optional[FileHandler] = None
+    try:
+        if settings.azure_blob_storage_name or settings.azure_document_intelligence_endpoint:
+            shared_credential = build_async_credential(client_id=settings.azure_client_id)
+        handler = FileHandler(
+            repository=repository,
+            azure_blob_storage_name=settings.azure_blob_storage_name,
+            azure_storage_container=settings.azure_storage_container,
+            azure_client_id=settings.azure_client_id,
+            credential=shared_credential,
+        )
         logger.info("File handler initialized")
         
-        # Initialize Document Intelligence service
-        doc_intelligence = DocumentIntelligenceService(
-            endpoint=os.getenv("AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT"),
-            key=os.getenv("AZURE_DOCUMENT_INTELLIGENCE_KEY"),
-            azure_tenant_id=os.getenv("AZURE_TENANT_ID"),
-            azure_client_id=os.getenv("AZURE_CLIENT_ID"),
-            azure_client_secret=os.getenv("AZURE_CLIENT_SECRET"),
-            azure_blob_storage_name=os.getenv("AZURE_BLOB_STORAGE_NAME")
-        )
-        logger.info("Document Intelligence service initialized")
+        intelligence: Optional[DocumentIntelligenceService] = None
+        if settings.azure_document_intelligence_endpoint:
+            intelligence = DocumentIntelligenceService(
+                endpoint=settings.azure_document_intelligence_endpoint,
+                azure_client_id=settings.azure_client_id,
+                credential=shared_credential,
+            )
+            logger.info("Document Intelligence service initialized")
+        else:
+            logger.warning("AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT is not configured; uploads cannot be processed")
         
-        # Initialize Tavily service for document research service
-        tavily_service = TavilySearchService(api_key=os.getenv("TAVILY_API_KEY"))
+        file_handler, doc_intelligence = handler, intelligence
         
         # Initialize Document Research service
         doc_research_service = DocumentResearchService(
@@ -1757,44 +1552,55 @@ async def lifespan(app: FastAPI):
         
         # Wire up file router dependencies
         files_router.set_services(file_handler, doc_intelligence)
+        app.state.file_handler = file_handler
         
     except Exception as e:
-        logger.warning(f"Failed to initialize file handling services: {e}. File upload features will not be available.")
-    
-    # Setup research agents
-    await setup_research_agents(agent_registry, settings)
-    
-    # Register the deep research workflow from local app folder
-    app_dir = Path(__file__).parent.parent.parent
-    workflow_path = app_dir / "workflows" / "deep_research.yaml"
-        
-    logger.info(f"Loading workflow from {workflow_path}")
-    await workflow_engine.register_workflow(str(workflow_path))
-    
-    # Initialize Cosmos DB connection for session persistence
-    try:
-        from app.persistence.cosmos_memory import get_cosmos_store
-        cosmos = get_cosmos_store()
-        await cosmos.initialize()
-        logger.info("Cosmos DB connection initialized for session persistence")
-    except Exception as e:
-        logger.warning(f"Failed to initialize Cosmos DB: {e}. Session persistence will not be available.")
+        if handler is not None and file_handler is None:
+            await handler.shutdown()
+        logger.warning(
+            "Failed to initialize file handling services; file upload features will not be available",
+            error_type=type(e).__name__,
+        )
     
     logger.info("Deep Research Backend API started successfully")
     
     yield
     
-    # Shutdown
+    # Shutdown (each step is independent so one failure cannot leak the others)
     logger.info("Shutting down Deep Research Backend API")
-    if file_handler:
-        await file_handler.shutdown()
+
+    async def _close(step: str, closer: Any) -> None:
+        try:
+            await closer()
+        except Exception as close_error:
+            logger.warning("Shutdown step failed", step=step, error_type=type(close_error).__name__)
+
+    if file_handler is not None:
+        await _close("file_handler", file_handler.shutdown)
+    if doc_intelligence is not None:
+        await _close("document_intelligence", doc_intelligence.close)
+    if shared_credential is not None:
+        await _close("credential", shared_credential.close)
+    if research_runtime is not None:
+        await _close("research_runtime", research_runtime.close)
+    if repository is not None:
+        await _close("repository", repository.close)
+    if agent_registry is not None:
+        await _close("agent_registry", agent_registry.shutdown)
+
+    # Leave no state behind for the next application start in this process
+    files_router.set_services(None, None)
+    app.state.research_repository = None
+    app.state.file_handler = None
+    agent_registry = orchestrator = research_runtime = tavily_service = repository = None
+    file_handler = doc_intelligence = doc_research_service = None
 
 
 # Create FastAPI app
 app = FastAPI(
     title="Deep Research API",
-    description="Backend API for Deep Research application using Foundation Framework",
-    version="1.0.0",
+    description="Backend API for the Deep Research application on the GA Microsoft Agent Framework",
+    version="2.0.0",
     lifespan=lifespan
 )
 
@@ -1818,13 +1624,16 @@ app.include_router(files_router.router)
 # Request/Response Models
 class ResearchRequest(BaseModel):
     """Request to start a research workflow."""
-    topic: str = Field(..., description="The research topic or question")
+    topic: str = Field(..., min_length=1, max_length=10000, description="The research topic or question")
     depth: str = Field(default="comprehensive", description="Research depth: quick, standard, comprehensive, exhaustive")
     max_sources: int = Field(default=10, description="Maximum number of sources to analyze")
     include_citations: bool = Field(default=True, description="Include citations in the report")
     execution_mode: str = Field(
         default="workflow", 
-        description="Execution mode: workflow (declarative YAML), code (programmatic patterns), or maf-workflow (MAF graph-based)"
+        description=(
+            "Execution mode: workflow or maf-workflow (the GA graph-based workflow: planner, parallel researchers, "
+            "synthesizer, reviewer, summarizer) or code (programmatic Sequential -> Concurrent -> Sequential patterns)"
+        )
     )
     session_id: Optional[str] = Field(default=None, description="Optional session ID to use existing session")
     model_deployment: Optional[str] = Field(default=None, description="Optional: Override automatic model selection with specific deployment name")
@@ -1880,84 +1689,174 @@ async def root():
     """Root API endpoint - returns API information."""
     return {
         "service": "Deep Research API",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "status": "running",
-        "framework": "Foundation Framework"
+        "framework": "Microsoft Agent Framework (GA)"
     }
 
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint."""
+    """Health check endpoint.
+
+    ``workflow_engine`` keeps its historical key (the dashboard reads it); it is ``ready`` once the model runtime
+    and the research orchestrator exist. ``components`` adds content-free readiness labels only.
+    """
+    ready = research_runtime is not None and orchestrator is not None
     return {
         "status": "healthy",
-        "timestamp": datetime.utcnow().isoformat(),
-        "workflow_engine": "ready" if workflow_engine else "initializing"
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "workflow_engine": "ready" if ready else "initializing",
+        "components": {
+            "model_runtime": "ready" if research_runtime is not None else "unavailable",
+            "persistence": "configured" if repository is not None else "unavailable",
+            "web_search": "enabled" if tavily_service is not None and tavily_service.available else "disabled",
+            "document_upload": "configured" if file_handler is not None and doc_intelligence is not None else "unavailable",
+        },
     }
+
+
+#: Research areas run in parallel by the graph workflow (``maf_workflow.execute_maf_workflow_research``).
+_GRAPH_RESEARCH_AREAS = 3
+
+
+def _graph_workflow_info() -> WorkflowInfoResponse:
+    """Describe the one execution graph: planner -> parallel researchers -> synthesizer -> reviewer -> summarizer.
+
+    ``timeout`` is ``0`` because the graph enforces no per-executor or per-run deadline of its own (the model
+    clients apply their request timeouts); the UI hides a zero timeout instead of showing a guarantee that does
+    not exist.
+    """
+    researchers = [f"researcher_{index}" for index in range(_GRAPH_RESEARCH_AREAS)]
+    tasks: List[Dict[str, Any]] = [
+        {
+            "id": "planner",
+            "name": "Create Research Plan",
+            "type": "agent",
+            "description": "Analyze the topic (and any uploaded documents) and split it into research areas",
+            "agent": "planner",
+            "depends_on": [],
+            "timeout": 0,
+            "parallel": False,
+        },
+    ]
+    for index, researcher_id in enumerate(researchers):
+        tasks.append({
+            "id": researcher_id,
+            "name": f"Research Area {index + 1}",
+            "type": "agent",
+            "description": (
+                "Run several search queries for one planned area against the web fallback (when enabled) and "
+                "the uploaded documents, and extract grounded, source-linked findings"
+            ),
+            "agent": "researcher",
+            "depends_on": ["planner"],
+            "timeout": 0,
+            "parallel": True,
+        })
+    tasks.extend([
+        {
+            "id": "synthesizer",
+            "name": "Synthesize Findings",
+            "type": "agent",
+            "description": "Merge the findings of all research areas into one cited report draft",
+            "agent": "synthesizer",
+            "depends_on": researchers,
+            "timeout": 0,
+            "parallel": False,
+        },
+        {
+            "id": "reviewer",
+            "name": "Review and Refine",
+            "type": "agent",
+            "description": "Check the draft against the gathered sources and improve structure and clarity",
+            "agent": "reviewer",
+            "depends_on": ["synthesizer"],
+            "timeout": 0,
+            "parallel": False,
+        },
+        {
+            "id": "summarizer",
+            "name": "Executive Summary",
+            "type": "agent",
+            "description": "Write the executive summary and assemble the final, source-linked output",
+            "agent": "summarizer",
+            "depends_on": ["reviewer"],
+            "timeout": 0,
+            "parallel": False,
+        },
+    ])
+    variables: List[Dict[str, Any]] = [
+        {
+            "name": "research_topic",
+            "type": "string",
+            "default": None,
+            "required": True,
+            "description": "The main topic or question to research",
+        },
+        {
+            "name": "research_depth",
+            "type": "string",
+            "default": "comprehensive",
+            "required": False,
+            "description": "Research depth level: quick, standard, comprehensive, exhaustive",
+        },
+        {
+            "name": "max_sources",
+            "type": "number",
+            "default": 10,
+            "required": False,
+            "description": "Maximum number of sources to analyze",
+        },
+        {
+            "name": "include_citations",
+            "type": "boolean",
+            "default": True,
+            "required": False,
+            "description": "Whether to include citations in the final report",
+        },
+        {
+            "name": "document_ids",
+            "type": "array",
+            "default": [],
+            "required": False,
+            "description": "Uploaded documents to ground the research in (PDF, DOCX or text)",
+        },
+    ]
+    return WorkflowInfoResponse(
+        name="deep_research_workflow",
+        version="2.0",
+        description=(
+            "Graph-based multi-agent research workflow on the GA Microsoft Agent Framework: planning, parallel "
+            "multi-query investigation, synthesis, review and an executive summary, grounded in real search "
+            "results and uploaded documents"
+        ),
+        variables=variables,
+        tasks=tasks,
+        total_tasks=len(tasks),
+        max_parallel_tasks=_GRAPH_RESEARCH_AREAS,
+        timeout=0,
+        orchestration_pattern="Graph (Planner → parallel Researchers → Synthesizer → Reviewer → Summarizer)",
+        execution_modes=["workflow", "code", "maf-workflow"],
+    )
 
 
 @app.get("/api/workflow/info", response_model=WorkflowInfoResponse)
 async def get_workflow_info():
-    """Get workflow configuration information."""
-    if not workflow_engine:
-        raise HTTPException(status_code=503, detail="Workflow engine not initialized")
-    
-    workflow_def = await workflow_engine.get_workflow("deep_research_workflow")
-    if not workflow_def:
-        raise HTTPException(status_code=404, detail="Deep research workflow not found")
-    
-    # Extract task information with dependencies
-    tasks_info = []
-    for task in workflow_def.tasks:
-        # task.type is already a string from the workflow definition
-        task_type = task.type if isinstance(task.type, str) else task.type.value
-        
-        task_info = {
-            "id": task.id,
-            "name": task.name,
-            "type": task_type,
-            "description": task.description or "",
-            "agent": task.agent if task_type == "agent" else None,
-            "depends_on": task.depends_on or [],
-            "timeout": task.timeout,
-            "parallel": len(task.depends_on or []) > 0 and task.depends_on[0] != "sequential"
-        }
-        tasks_info.append(task_info)
-    
-    # Extract variable information
-    variables_info = [
-        {
-            "name": var.name,
-            "type": var.type,
-            "default": var.default,
-            "required": var.required,
-            "description": var.description
-        }
-        for var in workflow_def.variables
-    ]
-    
-    return WorkflowInfoResponse(
-        name=workflow_def.name,
-        version=workflow_def.version,
-        description=workflow_def.description,
-        variables=variables_info,
-        tasks=tasks_info,
-        total_tasks=len(workflow_def.tasks),
-        max_parallel_tasks=workflow_def.max_parallel_tasks or 5,
-        timeout=workflow_def.timeout or 3600,
-        orchestration_pattern="Hybrid (Sequential → Concurrent → Sequential)",
-        execution_modes=["workflow", "code", "maf-workflow"]
-    )
+    """Get workflow configuration information (the GA graph; there is no second, declarative engine)."""
+    if research_runtime is None or orchestrator is None:
+        raise HTTPException(status_code=503, detail="Research services are not initialized")
+    return _graph_workflow_info()
 
 
 @app.get("/api/documents/available")
-async def get_available_documents(user_id: Optional[str] = None):
+async def get_available_documents(
+    user_id: Optional[str] = None,  # accepted for client compatibility; the authenticated user always wins
+    principal=Depends(current_principal),
+):
     """
-    Get list of available processed documents for research.
-    
-    Args:
-        user_id: Optional user ID filter
-    
+    Get list of the caller's available processed documents for research.
+
     Returns:
         List of available documents with metadata
     """
@@ -1968,185 +1867,215 @@ async def get_available_documents(user_id: Optional[str] = None):
         )
     
     try:
-        documents = await doc_research_service.get_available_documents(user_id=user_id)
+        documents = await doc_research_service.get_available_documents(principal_user_id(principal))
         
         return {
             "success": True,
             "documents": documents,
             "count": len(documents)
         }
+    except PersistenceUnavailableError:
+        raise HTTPException(status_code=503, detail="Document storage is not configured")
     except Exception as e:
-        logger.error("Failed to get available documents", error=str(e))
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get available documents: {str(e)}"
-        )
+        logger.error("Failed to get available documents", error_type=type(e).__name__)
+        raise HTTPException(status_code=500, detail="Failed to get available documents")
+
+
+#: Execution modes accepted by ``/api/research/start``. ``workflow`` is the UI's historical default (it used to
+#: select a declarative YAML engine); it now runs the same GA graph as ``maf-workflow``, so exactly one engine
+#: executes it and there is no second, parallel execution path.
+_EXECUTION_MODES = ("workflow", "maf-workflow", "code")
+
+
+def _execution_profile(execution_mode: str) -> Dict[str, Any]:
+    """Engine label, orchestration pattern and phase breakdown shown by the execution monitor for a mode."""
+    if execution_mode == "code":
+        return {
+            "workflow_engine": "Programmatic Code-based",
+            "orchestration_pattern": "Hybrid (Sequential → Concurrent → Sequential)",
+            "agents_used": ["planner", "writer", "reviewer", "summarizer"],
+            "parallel_tasks": 5,
+            "total_phases": 6,
+            "pattern_details": {
+                "phase_1": "Sequential Planning",
+                "phase_2": "Concurrent Investigation (5 parallel research tasks)",
+                "phase_3": "Sequential Synthesis",
+                "phase_4": "Sequential Validation",
+                "phase_5": "Sequential Finalization",
+                "phase_6": "Sequential Summarization",
+            },
+        }
+    return {
+        "workflow_engine": "MAF Graph-based Workflows",
+        "orchestration_pattern": "Graph-based (Executors with Fan-out/Fan-in)",
+        "agents_used": ["planner", "researcher", "synthesizer", "reviewer", "summarizer"],
+        "parallel_tasks": _GRAPH_RESEARCH_AREAS,
+        "total_phases": 5,
+        "pattern_details": {
+            "planner": "Create research plan",
+            "researchers": f"Parallel research (fan-out to {_GRAPH_RESEARCH_AREAS} executors)",
+            "synthesizer": "Combine findings (fan-in from researchers)",
+            "reviewer": "Validate quality",
+            "summarizer": "Create executive summary",
+        },
+    }
 
 
 @app.post("/api/research/start", response_model=ResearchResponse)
-async def start_research(request: ResearchRequest, req: Request, background_tasks: BackgroundTasks):
-    """Start a new research workflow execution."""
-    if not workflow_engine or not agent_registry:
+async def start_research(
+    request: ResearchRequest,
+    background_tasks: BackgroundTasks,
+    principal=Depends(current_principal),
+):
+    """Start a new research workflow execution for the authenticated caller."""
+    if agent_registry is None or orchestrator is None:
         raise HTTPException(status_code=503, detail="Services not initialized")
+    if research_runtime is None:
+        raise HTTPException(status_code=503, detail="Research model access is not configured")
     
     try:
-        # Extract authenticated user (for session tracking)
-        from app.auth.auth_utils import get_authenticated_user_details
-        user_details = get_authenticated_user_details(req.headers)
-        user_id = user_details.get("user_principal_id", "dev-user@localhost")
+        user_id = principal_user_id(principal)
+
+        if request.execution_mode not in _EXECUTION_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail="Unknown execution_mode (expected workflow, maf-workflow or code)",
+            )
+        if request.depth not in DEPTH_CONFIGS:
+            # A mistyped depth used to fall back silently to "comprehensive" (graph) or fail mid-run (code pipeline)
+            raise HTTPException(
+                status_code=400,
+                detail="Unknown depth (expected quick, standard, comprehensive or exhaustive)",
+            )
+        if not request.topic.strip():
+            raise HTTPException(status_code=400, detail="A research topic is required")
+        if request.session_id is not None and not is_valid_session_id(request.session_id):
+            raise HTTPException(status_code=400, detail="Invalid session_id")
+        if request.model_deployment:
+            # A selection that is not one of the served model aliases must not be silently remapped to another model
+            known_deployments = {entry["deployment_name"].lower() for entry in _deployment_catalog()}
+            if request.model_deployment.strip().lower() not in known_deployments:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unknown model_deployment (see /api/models/deployments for the available models)",
+                )
         
         # Generate execution ID
         execution_id = str(uuid.uuid4())
         
-        # Ensure session exists in Cosmos DB (create if doesn't exist)
+        # Prepare document context if documents are selected. Selected documents that cannot be loaded (removed,
+        # still processing, or not the caller's) fail the request instead of silently running without them.
+        document_context_data = None
+        selected_documents = list(dict.fromkeys(request.document_ids))
+        if selected_documents:
+            logger.info("Preparing document context", document_count=len(selected_documents))
+            document_context_data = await prepare_document_context(selected_documents, user_id)
+            loaded_documents = document_context_data["documents_loaded"] if document_context_data else 0
+            if loaded_documents < len(selected_documents):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{len(selected_documents) - loaded_documents} of {len(selected_documents)} "
+                        "selected documents are not available"
+                    ),
+                )
+            logger.info(
+                "Document context prepared for research",
+                document_count=len(selected_documents),
+                total_words=document_context_data["document_stats"].get("total_words", 0),
+                total_pages=document_context_data["document_stats"].get("total_pages", 0),
+                context_length=len(document_context_data["document_context"]),
+            )
+        else:
+            logger.info("No documents selected - using web search only")
+        
+        # Persist the session and the run (in-memory only when persistence is unavailable)
         session_id = request.session_id
         run_id = None
-        try:
-            from app.persistence.cosmos_memory import get_cosmos_store
-            from app.models.persistence_models import ResearchSession, ResearchRun
-            from datetime import timezone
-            
-            cosmos = get_cosmos_store()
-            await cosmos.initialize()
-            
-            # Ensure session exists
-            if session_id:
-                existing_session = await cosmos.get_session(session_id)
-                if not existing_session:
-                    # Create new session with provided session_id
-                    new_session = ResearchSession(
-                        session_id=session_id,
-                        user_id=user_id
-                    )
-                    await cosmos.create_session(new_session)
-                    logger.info("Created new session in Cosmos DB", session_id=session_id, user_id=user_id)
-                else:
-                    # Update last_active
-                    await cosmos.update_session(session_id, {"last_active": datetime.now(timezone.utc)})
-                    logger.info("Using existing session", session_id=session_id, user_id=user_id)
-            else:
-                # No session_id provided, create new one
-                new_session = ResearchSession(
-                    session_id=f"session-{int(datetime.now(timezone.utc).timestamp() * 1000)}",
-                    user_id=user_id
+        if repository is not None:
+            try:
+                session_id = session_id or new_session_id()
+                session = await repository.ensure_session(session_id, user_id)
+                assert_owner(session, principal, what="Session")
+                await repository.touch_session(session_id)
+
+                # Create research run in the session
+                run = ResearchRun(
+                    run_id=execution_id,  # Use execution_id as run_id
+                    session_id=session_id,
+                    user_id=user_id,
+                    topic=request.topic,
+                    depth=request.depth,
+                    max_sources=request.max_sources,
+                    include_citations=request.include_citations,
+                    execution_mode=request.execution_mode,
+                    status="pending"
                 )
-                await cosmos.create_session(new_session)
-                session_id = new_session.session_id
-                logger.info("Created new session (no ID provided)", session_id=session_id, user_id=user_id)
-            
-            # Create research run in the session
-            run = ResearchRun(
-                run_id=execution_id,  # Use execution_id as run_id
-                session_id=session_id,
-                user_id=user_id,
-                topic=request.topic,
-                depth=request.depth,
-                max_sources=request.max_sources,
-                include_citations=request.include_citations,
-                execution_mode=request.execution_mode,
-                status="pending"
-            )
-            
-            logger.info(f"Creating ResearchRun in Cosmos DB: run_id={run.run_id}, session_id={session_id}, topic={request.topic}")
-            
-            await cosmos.create_run(run)
-            run_id = run.run_id
-            
-            logger.info(
-                "✅ CREATED ResearchRun in Cosmos DB",
-                session_id=session_id,
-                run_id=run_id,
-                user_id=user_id,
-                topic=request.topic
-            )
-        except Exception as e:
-            logger.error(f"❌ FAILED to persist to Cosmos DB: {e}. Continuing without persistence.", exc_info=True)
-        
-        # Prepare document context if documents are selected
-        document_context_data = None
-        if request.document_ids and len(request.document_ids) > 0:
-            logger.info(
-                f"🔍 Preparing document context from {len(request.document_ids)} selected documents",
-                document_ids=request.document_ids
-            )
-            document_context_data = await prepare_document_context(request.document_ids)
-            if document_context_data:
-                logger.info(
-                    f"📄 Document context prepared for research",
-                    document_count=len(request.document_ids),
-                    total_words=document_context_data["document_stats"].get("total_words", 0),
-                    total_pages=document_context_data["document_stats"].get("total_pages", 0),
-                    context_length=len(document_context_data["document_context"])
+                await repository.create_run(run)
+                run_id = run.run_id
+                logger.info("Created research run", session_id=session_id, run_id=run_id)
+            except HTTPException:
+                raise
+            except Exception as e:
+                logger.error(
+                    "Failed to persist the research run; continuing without persistence",
+                    error_type=type(e).__name__,
                 )
-            else:
-                logger.warning(f"⚠️ Failed to prepare document context despite having document IDs")
         else:
-            logger.info(f"ℹ️ No documents selected - using web search only")
-        
-        # Determine workflow engine and pattern based on execution mode
-        if request.execution_mode == "maf-workflow":
-            workflow_engine_type = "MAF Graph-based Workflows"
-            orchestration_pattern = "Graph-based (Executors with Fan-out/Fan-in)"
-            pattern_details = {
-                "planner": "Create research plan",
-                "researchers": "Parallel research (fan-out to 3 executors)",
-                "synthesizer": "Combine findings (fan-in from researchers)",
-                "reviewer": "Validate quality",
-                "summarizer": "Create executive summary"
-            }
-        elif request.execution_mode == "code":
-            workflow_engine_type = "Programmatic Code-based"
-            orchestration_pattern = "Hybrid (Sequential → Concurrent → Sequential)"
-            pattern_details = {
-                "phase_1": "Sequential Planning",
-                "phase_2": "Concurrent Investigation (5 parallel research tasks)",
-                "phase_3": "Sequential Synthesis",
-                "phase_4": "Sequential Validation",
-                "phase_5": "Sequential Finalization",
-                "phase_6": "Sequential Summarization"
-            }
-        else:  # workflow
-            workflow_engine_type = "Declarative YAML-based"
-            orchestration_pattern = "Hybrid (Sequential → Concurrent → Sequential)"
-            pattern_details = {
-                "phase_1": "Sequential Planning",
-                "phase_2": "Concurrent Investigation (5 parallel research tasks)",
-                "phase_3": "Sequential Synthesis",
-                "phase_4": "Sequential Validation",
-                "phase_5": "Sequential Finalization",
-                "phase_6": "Sequential Summarization"
-            }
+            logger.warning("Research persistence is not configured; this run will not be saved")
+
+        profile = _execution_profile(request.execution_mode)
         
         # Store execution info with metadata
         active_executions[execution_id] = {
             "id": execution_id,
             "status": "running",
-            "start_time": datetime.now().isoformat(),
+            "start_time": utc_now().isoformat(),
             "request": request.model_dump(),
             "progress": 0.0,
-            "current_task": "Initializing..." if request.execution_mode in ["code", "maf-workflow"] else None,
+            "current_task": "Initializing...",
             "completed_tasks": [],
             "failed_tasks": [],
+            "user_id": user_id,  # Owner: every status/stream/export read is checked against it
             "session_id": session_id,  # For Cosmos DB persistence
             "run_id": run_id,  # For Cosmos DB persistence
             "metadata": {
                 "topic": request.topic,  # Research topic/objective
                 "execution_mode": request.execution_mode,
-                "orchestration_pattern": orchestration_pattern,
-                "framework": "Foundation Framework",
-                "workflow_engine": workflow_engine_type,
-                "agent_count": 5,
-                "agents_used": ["planner", "researcher", "writer", "reviewer", "summarizer"],
-                "parallel_tasks": 3 if request.execution_mode == "maf-workflow" else 5,
-                "total_phases": 5 if request.execution_mode == "maf-workflow" else 6,
-                "pattern_details": pattern_details
+                "orchestration_pattern": profile["orchestration_pattern"],
+                "framework": "Microsoft Agent Framework (GA)",
+                "workflow_engine": profile["workflow_engine"],
+                "agent_count": len(profile["agents_used"]),
+                "agents_used": profile["agents_used"],
+                "parallel_tasks": profile["parallel_tasks"],
+                "total_phases": profile["total_phases"],
+                "pattern_details": profile["pattern_details"]
             }
         }
         
         # Execute based on mode
-        if request.execution_mode == "maf-workflow":
-            # MAF Workflow execution: Use graph-based workflow with executors
-            logger.info(f"Starting MAF workflow-based research execution", execution_id=execution_id, topic=request.topic)
+        if request.execution_mode == "code":
+            # Code-based execution: Use programmatic approach with orchestrator
+            logger.info("Starting code-based research execution", execution_id=execution_id)
+            background_tasks.add_task(
+                execute_code_based_research,
+                execution_id,
+                agent_registry,
+                orchestrator,
+                request.topic,
+                request.depth,
+                request.max_sources,
+                request.include_citations,
+                document_context_data,  # Pass document context
+                request.model_deployment
+            )
+        else:
+            # Graph-based execution (maf-workflow, and the historical "workflow" default): one GA workflow
+            logger.info(
+                "Starting graph-based research execution",
+                execution_id=execution_id,
+                mode=request.execution_mode,
+            )
             
             # Get depth configuration
             depth_config = DEPTH_CONFIGS.get(request.depth, DEPTH_CONFIGS["comprehensive"])
@@ -2157,217 +2086,102 @@ async def start_research(request: ResearchRequest, req: Request, background_task
                 execution_id,
                 request.topic,
                 max_sources_for_depth,  # Use depth-specific max_sources
-                document_context_data  # Pass document context
+                document_context_data,  # Pass document context
+                request.model_deployment
             )
-        elif request.execution_mode == "code":
-            # Code-based execution: Use programmatic approach with orchestrator
-            logger.info(f"Starting code-based research execution", execution_id=execution_id, topic=request.topic)
-            background_tasks.add_task(
-                execute_code_based_research,
-                execution_id,
-                agent_registry,
-                orchestrator,
-                request.topic,
-                request.depth,
-                request.max_sources,
-                request.include_citations,
-                document_context_data  # Pass document context
-            )
-        else:
-            # Workflow-based execution: Use declarative YAML
-            logger.info(f"Starting workflow-based research execution", execution_id=execution_id, topic=request.topic)
-            
-            # Get depth configuration
-            depth_config = DEPTH_CONFIGS.get(request.depth, DEPTH_CONFIGS["comprehensive"])
-            logger.info(f"🎯 YAML Workflow depth: {request.depth}", config=depth_config)
-            
-            # Override max_sources with depth-specific value
-            max_sources_for_depth = depth_config["max_sources"]
-            
-            # Prepare workflow variables
-            variables = {
-                "research_topic": request.topic,
-                "research_depth": request.depth,
-                "max_sources": max_sources_for_depth,  # Use depth-specific max_sources
-                "include_citations": request.include_citations,
-                "depth_config": depth_config,  # Pass full config for agents to use
-                "document_context": document_context_data["document_context"] if document_context_data else "",  # Pass document context
-                "has_documents": bool(document_context_data)  # Flag to indicate documents are available
-            }
-            
-            # Start workflow execution with our execution_id
-            workflow_execution_id = await workflow_engine.execute_workflow(
-                workflow_name="deep_research_workflow",
-                variables=variables
-            )
-            
-            # Map workflow execution ID to our execution ID
-            active_executions[execution_id]["workflow_execution_id"] = workflow_execution_id
-            
-            # Start background task to monitor workflow execution
-            background_tasks.add_task(monitor_execution, execution_id)
         
-        logger.info(f"Started research execution", execution_id=execution_id, topic=request.topic, mode=request.execution_mode)
+        logger.info(
+            "Started research execution",
+            execution_id=execution_id,
+            topic_chars=len(request.topic),
+            mode=request.execution_mode,
+        )
         
         return ResearchResponse(
             execution_id=execution_id,
             status="running",
-            message=f"Research execution started for topic: {request.topic} (mode: {request.execution_mode})",
+            message=f"Research execution started (mode: {request.execution_mode})",
             execution_mode=request.execution_mode,
-            orchestration_pattern="Hybrid (Sequential → Concurrent → Sequential)"
+            orchestration_pattern=profile["orchestration_pattern"]
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Failed to start research execution", error=str(e))
-        raise HTTPException(status_code=500, detail=f"Failed to start execution: {str(e)}")
+        logger.error("Failed to start research execution", error_type=type(e).__name__)
+        raise HTTPException(status_code=500, detail="Failed to start execution")
+
+
+def _rehydrate_result(run: ResearchRun) -> Optional[Dict[str, Any]]:
+    """Rebuild the ``result`` payload the UI renders from a persisted run (``None`` when nothing was stored)."""
+    task_results = run.result_sections or run.task_results or {}
+    metadata_source = run.metadata or {}
+
+    logger.info(
+        "Rehydrating historical execution",
+        execution_id=run.run_id,
+        task_result_keys=list(task_results.keys()) if isinstance(task_results, dict) else type(task_results).__name__,
+        metadata_keys=list(metadata_source.keys()) if isinstance(metadata_source, dict) else type(metadata_source).__name__,
+    )
+
+    def pick_value(key: str) -> Any:
+        if isinstance(task_results, dict) and task_results.get(key):
+            return task_results.get(key)
+        if isinstance(metadata_source, dict):
+            return metadata_source.get(key)
+        return None
+
+    result = {
+        "research_plan": pick_value("research_plan") or "",
+        "core_concepts": pick_value("core_concepts") or "",
+        "current_state": pick_value("current_state") or "",
+        "applications": pick_value("applications") or "",
+        "challenges": pick_value("challenges") or "",
+        "future_trends": pick_value("future_trends") or "",
+        "final_report": run.research_report
+            or pick_value("final_report")
+            or pick_value("report")
+            or "",
+        "executive_summary": run.summary
+            or pick_value("executive_summary")
+            or pick_value("summary")
+            or "",
+        "validation_results": pick_value("validation_results") or "",
+    }
+
+    # Remove empty entries to avoid frontend fallback rendering
+    result = {k: v for k, v in result.items() if v}
+    return result or None
 
 
 @app.get("/api/research/status/{execution_id}", response_model=ExecutionStatusResponse)
-async def get_execution_status(execution_id: str):
-    """Get the status of a research execution (workflow or code-based)."""
+async def get_execution_status(execution_id: str, principal=Depends(current_principal)):
+    """Get the status of a research execution (graph or code-based) owned by the caller."""
+    user_id = principal_user_id(principal)
     
-    # Check if execution is active (in-memory)
-    if execution_id in active_executions:
-        # Active execution - get from memory
-        exec_info = active_executions[execution_id]
-        execution_mode = exec_info.get("request", {}).get("execution_mode", "workflow")
-        
-        if execution_mode in ["code", "maf-workflow"]:
-            # Code-based or MAF workflow execution: Get status from active_executions
-            status = exec_info.get("status", "running")
-            start_time = exec_info.get("start_time")
-            end_time = exec_info.get("end_time")
-            # Check both "results" (code-based) and "result" (maf-workflow) for compatibility
-            results = exec_info.get("results") or exec_info.get("result")
-            error = exec_info.get("error")
-            
-            # Get progress information updated during execution
-            progress = exec_info.get("progress", 0.0)
-            current_task = exec_info.get("current_task")
-            completed_tasks = exec_info.get("completed_tasks", [])
-            failed_tasks = exec_info.get("failed_tasks", [])
-            
-            # Calculate duration
-            duration = exec_info.get("duration")
-            
-            return ExecutionStatusResponse(
-                execution_id=execution_id,
-                status=status,
-                progress=progress,
-                current_task=current_task,
-                completed_tasks=completed_tasks,
-                failed_tasks=failed_tasks,
-                start_time=start_time,
-                end_time=end_time,
-                duration=duration,
-                result=results,
-                error=error,
-                metadata=exec_info.get("metadata", {})
-            )
-        else:
-            # Workflow-based execution: Get status from workflow engine
-            if not workflow_engine:
-                raise HTTPException(status_code=503, detail="Workflow engine not initialized")
-            
-            # Get the workflow execution ID (may be different from our execution_id)
-            workflow_execution_id = exec_info.get("workflow_execution_id", execution_id)
-            
-            status_info = await workflow_engine.get_execution_status(workflow_execution_id)
-            execution = await workflow_engine.get_execution(workflow_execution_id)
-            
-            if not status_info or not execution:
-                raise HTTPException(status_code=404, detail=f"Workflow execution {workflow_execution_id} not found in workflow engine")
-            
-            # Extract information from status
-            progress = status_info.get("progress", 0)
-            completed_count = status_info.get("completed_tasks", 0)
-            total_count = status_info.get("total_tasks", 0)
-            workflow_status = status_info.get("status", "running")
-            
-            # Find current task
-            current_task = None
-            completed_tasks = []
-            failed_tasks = []
-            
-            if hasattr(execution, 'task_executions'):
-                task_list = execution.task_executions if isinstance(execution.task_executions, list) else list(execution.task_executions.values())
-                for t in task_list:
-                    task_name = t.task_name if hasattr(t, 'task_name') else str(t)
-                    task_status = str(t.status).lower() if hasattr(t, 'status') else "unknown"
-                    
-                    if "running" in task_status:
-                        current_task = task_name
-                    elif "success" in task_status or "completed" in task_status:
-                        completed_tasks.append(task_name)
-                    elif "failed" in task_status or "error" in task_status:
-                        failed_tasks.append(task_name)
-            
-            # Calculate duration
-            duration = None
-            start_time = None
-            end_time = None
-            
-            if hasattr(execution, 'start_time') and execution.start_time:
-                start_time = execution.start_time.isoformat() if hasattr(execution.start_time, 'isoformat') else str(execution.start_time)
-                end = execution.end_time if hasattr(execution, 'end_time') and execution.end_time else datetime.now()
-                if hasattr(execution.start_time, 'timestamp'):
-                    duration = (end - execution.start_time).total_seconds()
-            
-            if hasattr(execution, 'end_time') and execution.end_time:
-                end_time = execution.end_time.isoformat() if hasattr(execution.end_time, 'isoformat') else str(execution.end_time)
-            
-            # Get result and error
-            result = None
-            error = status_info.get("error")
-            
-            if "success" in workflow_status.lower():
-                # Try to get results from execution.variables (where workflow stores outputs)
-                if hasattr(execution, 'variables') and execution.variables:
-                    result = execution.variables
-                # Fallback to other result attributes
-                elif hasattr(execution, 'result') and execution.result:
-                    result = execution.result
-                elif hasattr(execution, 'outputs') and execution.outputs:
-                    result = execution.outputs
-                
-                # Log what we found
-                if result:
-                    logger.info(f"Retrieved execution results", execution_id=execution_id, result_keys=list(result.keys()) if isinstance(result, dict) else type(result).__name__)
-                else:
-                    logger.warning(f"No results found for completed execution", execution_id=execution_id)
-            
-            # Get metadata from stored execution info
-            metadata = exec_info.get("metadata", {})
-            
-            return ExecutionStatusResponse(
-                execution_id=execution_id,
-                status=workflow_status,
-                progress=progress,
-                current_task=current_task,
-                completed_tasks=completed_tasks,
-                failed_tasks=failed_tasks,
-                start_time=start_time,
-                end_time=end_time,
-                duration=duration,
-                result=result,
-                error=error,
-                metadata=metadata
-            )
+    # Check if execution is active (in-memory); a foreign execution answers 404 exactly like a missing one
+    exec_info = _owned_run_or_404(user_id, execution_id)
+    if exec_info is not None:
+        # Both background tasks keep the final payload under "results" (the graph task also under "result")
+        return ExecutionStatusResponse(
+            execution_id=execution_id,
+            status=exec_info.get("status", "running"),
+            progress=exec_info.get("progress", 0.0),
+            current_task=exec_info.get("current_task"),
+            completed_tasks=exec_info.get("completed_tasks", []),
+            failed_tasks=exec_info.get("failed_tasks", []),
+            start_time=exec_info.get("start_time"),
+            end_time=exec_info.get("end_time"),
+            duration=exec_info.get("duration"),
+            result=exec_info.get("results") or exec_info.get("result"),
+            error=exec_info.get("error"),
+            metadata=exec_info.get("metadata", {})
+        )
     else:
-        # Historical execution - load from Cosmos DB
+        # Historical execution - load from persistence (404 for a missing or foreign run)
         try:
-            logger.info("Loading historical execution from Cosmos DB", execution_id=execution_id)
-            
-            # Get cosmos store instance
-            from app.persistence.cosmos_memory import get_cosmos_store
-            cosmos = get_cosmos_store()
-            await cosmos.initialize()
-            
-            # Get the run from Cosmos DB using execution_id as run_id
-            run = await cosmos.get_run(execution_id)
-            
-            if not run:
-                raise HTTPException(status_code=404, detail=f"Execution {execution_id} not found in history")
+            logger.info("Loading historical execution", execution_id=execution_id)
+            run = await _persisted_run_or_404(user_id, execution_id)
             
             # Build execution status from stored run data
             status = run.status
@@ -2382,47 +2196,7 @@ async def get_execution_status(execution_id: str):
             duration = run.execution_time
             
             # Build result from stored data
-            result = None
-            if status == "completed":
-                task_results = run.result_sections or run.task_results or {}
-                metadata_source = run.metadata or {}
-
-                logger.info(
-                    "Rehydrating historical execution",
-                    execution_id=execution_id,
-                    task_result_keys=list(task_results.keys()) if isinstance(task_results, dict) else type(task_results).__name__,
-                    metadata_keys=list(metadata_source.keys()) if isinstance(metadata_source, dict) else type(metadata_source).__name__
-                )
-
-                def pick_value(key: str) -> Any:
-                    if isinstance(task_results, dict) and task_results.get(key):
-                        return task_results.get(key)
-                    if isinstance(metadata_source, dict):
-                        return metadata_source.get(key)
-                    return None
-
-                result = {
-                    "research_plan": pick_value("research_plan") or "",
-                    "core_concepts": pick_value("core_concepts") or "",
-                    "current_state": pick_value("current_state") or "",
-                    "applications": pick_value("applications") or "",
-                    "challenges": pick_value("challenges") or "",
-                    "future_trends": pick_value("future_trends") or "",
-                    "final_report": run.research_report
-                        or pick_value("final_report")
-                        or pick_value("report")
-                        or "",
-                    "executive_summary": run.summary
-                        or pick_value("executive_summary")
-                        or pick_value("summary")
-                        or "",
-                    "validation_results": pick_value("validation_results") or "",
-                }
-
-                # Remove empty entries to avoid frontend fallback rendering
-                result = {k: v for k, v in result.items() if v}
-                if not result:
-                    result = None
+            result = _rehydrate_result(run) if status == "completed" else None
             
             # Get error if failed
             error = run.error_message
@@ -2458,113 +2232,51 @@ async def get_execution_status(execution_id: str):
         except HTTPException:
             raise
         except Exception as e:
-            logger.error("Error loading historical execution", execution_id=execution_id, error=str(e))
-            raise HTTPException(status_code=500, detail=f"Error loading execution from history: {str(e)}")
+            logger.error("Error loading historical execution", execution_id=execution_id, error_type=type(e).__name__)
+            raise HTTPException(status_code=500, detail="Error loading execution from history")
 
 
 
 @app.get("/api/research/list")
-async def list_executions(request: Request):
-    """List all research executions (active and recent from Cosmos DB) for the authenticated user."""
-    # Extract authenticated user
-    from app.auth.auth_utils import get_authenticated_user_details
-    user_details = get_authenticated_user_details(request.headers)
-    user_id = user_details.get("user_principal_id")
-    
-    if not user_id:
-        raise HTTPException(status_code=401, detail="User authentication required")
+async def list_executions(principal=Depends(current_principal)):
+    """List the caller's research executions (active ones plus those started in the last 24 hours)."""
+    user_id = principal_user_id(principal)
     
     executions = []
     
     # Get active executions (in-memory) for this user
-    for exec_id, exec_info in active_executions.items():
+    for exec_id, exec_info in list(active_executions.items()):
+        if exec_info.get("user_id") != user_id:
+            continue  # Skip executions from other users
+
+        request_info = exec_info.get("request", {})
+        executions.append({
+            "execution_id": exec_id,
+            "status": exec_info.get("status", "running"),
+            "topic": request_info.get("topic", "Unknown"),
+            "start_time": exec_info.get("start_time"),
+            "end_time": exec_info.get("end_time"),
+        })
+
+    # Get recent executions from persistence (last 24 hours, at most 50) for this user
+    if repository is not None:
         try:
-            # Check if this execution belongs to the user
-            exec_user_id = exec_info.get("user_id")
-            if exec_user_id != user_id:
-                continue  # Skip executions from other users
-            
-            request_info = exec_info.get("request", {})
-            execution_mode = request_info.get("execution_mode", "workflow")
-            
-            if execution_mode in ["code", "maf-workflow"]:
-                # Code-based or MAF workflow execution
-                executions.append({
-                    "execution_id": exec_id,
-                    "status": exec_info.get("status", "running"),
-                    "topic": request_info.get("topic", "Unknown"),
-                    "start_time": exec_info.get("start_time"),
-                    "end_time": exec_info.get("end_time"),
-                })
-            else:
-                # Workflow-based execution
-                if workflow_engine:
-                    status_info = await workflow_engine.get_execution_status(exec_id)
-                    execution = await workflow_engine.get_execution(exec_id)
-                    
-                    if status_info and execution:
-                        start_time = None
-                        end_time = None
-                        
-                        if hasattr(execution, 'start_time') and execution.start_time:
-                            start_time = execution.start_time.isoformat() if hasattr(execution.start_time, 'isoformat') else str(execution.start_time)
-                        
-                        if hasattr(execution, 'end_time') and execution.end_time:
-                            end_time = execution.end_time.isoformat() if hasattr(execution.end_time, 'isoformat') else str(execution.end_time)
-                        
-                        executions.append({
-                            "execution_id": exec_id,
-                            "status": status_info.get("status", "unknown"),
-                            "topic": request_info.get("topic", "Unknown"),
-                            "start_time": start_time,
-                            "end_time": end_time,
-                        })
+            recent_runs = await repository.get_recent_runs(
+                user_id, since=utc_now() - timedelta(hours=24), limit=50
+            )
+            for item in recent_runs:
+                run_id = item.get("run_id")
+                # Only add if not already in active executions
+                if run_id and run_id not in active_executions:
+                    executions.append({
+                        "execution_id": run_id,
+                        "status": item.get("status", "unknown"),
+                        "topic": item.get("topic", "Unknown"),
+                        "start_time": item.get("started_at"),
+                        "end_time": item.get("completed_at"),
+                    })
         except Exception as e:
-            logger.error(f"Error getting active execution info", execution_id=exec_id, error=str(e))
-    
-    # Get recent completed executions from Cosmos DB (last 24 hours) for this user
-    try:
-        from app.persistence.cosmos_memory import get_cosmos_store
-        from datetime import datetime, timedelta
-        
-        cosmos = get_cosmos_store()
-        await cosmos.ensure_initialized()
-        
-        # Get recent runs (last 50) for this specific user
-        query = """
-        SELECT c.run_id, c.status, c.topic, c.started_at, c.completed_at
-        FROM c 
-        WHERE c.data_type='research_run' 
-        AND c.user_id=@user_id
-        AND c.started_at >= @cutoff_time
-        ORDER BY c.started_at DESC
-        OFFSET 0 LIMIT 50
-        """
-        
-        # Get runs from last 24 hours
-        cutoff = (datetime.utcnow() - timedelta(hours=24)).isoformat()
-        parameters = [
-            {"name": "@user_id", "value": user_id},
-            {"name": "@cutoff_time", "value": cutoff}
-        ]
-        
-        query_iter = cosmos._container.query_items(
-            query=query,
-            parameters=parameters
-        )
-        
-        async for item in query_iter:
-            # Only add if not already in active executions
-            if item['run_id'] not in active_executions:
-                executions.append({
-                    "execution_id": item['run_id'],
-                    "status": item.get('status', 'unknown'),
-                    "topic": item.get('topic', 'Unknown'),
-                    "start_time": item.get('started_at'),
-                    "end_time": item.get('completed_at'),
-                })
-    except Exception as e:
-        logger.warning(f"Failed to load recent executions from Cosmos DB", error=str(e))
+            logger.warning("Failed to load recent executions from persistence", error_type=type(e).__name__)
     
     return {"executions": executions}
 
@@ -2572,34 +2284,25 @@ async def list_executions(request: Request):
 @app.get("/api/models/deployments")
 async def get_deployments():
     """
-    Get all Azure OpenAI deployments available in the AI Foundry resource.
-    Returns chat and embedding model deployments with metadata.
+    Get the chat models this deployment serves (the accelerator's model-role aliases behind the AI gateway).
+
+    ``chat_models`` is what the UI lists; there is no Azure OpenAI account or management-plane lookup behind it,
+    so no capacity/SKU values are reported.
     """
-    try:
-        from .services.azure_openai_deployment_service import get_deployment_service
-        
-        # Get configuration from environment
-        subscription_id = os.getenv("AZURE_SUBSCRIPTION_ID")
-        resource_group = os.getenv("AZURE_AI_FOUNDRY_RESOURCE_GROUP")
-        
-        # Extract account name from endpoint
-        endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "")
-        account_name = endpoint.split("//")[1].split(".")[0] if "//" in endpoint else ""
-        
-        if not all([subscription_id, resource_group, account_name]):
-            logger.error("Missing Azure configuration for deployment service")
-            raise HTTPException(
-                status_code=500,
-                detail="Azure OpenAI configuration incomplete. Check AZURE_SUBSCRIPTION_ID, AZURE_AI_FOUNDRY_RESOURCE_GROUP, and AZURE_OPENAI_ENDPOINT"
-            )
-        
-        async with get_deployment_service(subscription_id, resource_group, account_name) as service:
-            summary = await service.get_deployments_summary()
-            return summary
-            
-    except Exception as e:
-        logger.error(f"Error fetching deployments: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to fetch deployments: {str(e)}")
+    if research_runtime is None:
+        raise HTTPException(status_code=503, detail="Research model access is not configured")
+
+    chat_models = _deployment_catalog()
+    return {
+        "total_deployments": len(chat_models),
+        "chat_models": chat_models,
+        "embedding_models": [],
+        "other_models": [],
+        "account_info": {
+            "source": "accelerator model-role aliases",
+            "via_apim": research_runtime.via_apim,
+        },
+    }
 
 
 @app.get("/api/models/config")
@@ -2608,39 +2311,21 @@ async def get_model_configs():
     Get model configurations for all research depth levels.
     Shows recommended models, temperature, max_tokens for each depth.
     """
-    try:
-        from .services.azure_openai_deployment_service import get_deployment_service
-        from .services.model_config_service import ModelConfigService
-        
-        # Get configuration from environment
-        subscription_id = os.getenv("AZURE_SUBSCRIPTION_ID")
-        resource_group = os.getenv("AZURE_AI_FOUNDRY_RESOURCE_GROUP")
-        endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "")
-        account_name = endpoint.split("//")[1].split(".")[0] if "//" in endpoint else ""
-        
-        if not all([subscription_id, resource_group, account_name]):
-            logger.error("Missing Azure configuration")
-            raise HTTPException(status_code=500, detail="Azure configuration incomplete")
-        
-        # Fetch available deployments
-        async with get_deployment_service(subscription_id, resource_group, account_name) as service:
-            summary = await service.get_deployments_summary()
-            chat_models = summary.get("chat_models", [])
-        
-        # Create model config service with available deployments
-        config_service = ModelConfigService(available_deployments=chat_models)
-        
-        # Get configurations for all depth levels
-        all_configs = config_service.get_all_depth_configs()
-        
-        return {
-            "depth_configs": all_configs,
-            "available_chat_models": chat_models
-        }
-        
-    except Exception as e:
-        logger.error(f"Error fetching model configs: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to fetch model configs: {str(e)}")
+    if research_runtime is None:
+        raise HTTPException(status_code=503, detail="Research model access is not configured")
+
+    chat_models = _deployment_catalog()
+
+    # Create model config service with the served model aliases
+    config_service = ModelConfigService(available_deployments=chat_models)
+
+    # Get configurations for all depth levels
+    all_configs = config_service.get_all_depth_configs()
+
+    return {
+        "depth_configs": all_configs,
+        "available_chat_models": chat_models
+    }
 
 
 @app.get("/api/models/for-depth/{depth}")
@@ -2652,51 +2337,33 @@ async def get_models_for_depth(depth: str):
         depth: Research depth (quick, standard, comprehensive, exhaustive)
     """
     if depth not in ["quick", "standard", "comprehensive", "exhaustive"]:
-        raise HTTPException(status_code=400, detail=f"Invalid depth: {depth}")
+        raise HTTPException(status_code=400, detail="Invalid depth")
+    if research_runtime is None:
+        raise HTTPException(status_code=503, detail="Research model access is not configured")
     
-    try:
-        from .services.azure_openai_deployment_service import get_deployment_service
-        from .services.model_config_service import ModelConfigService
-        
-        # Get configuration from environment
-        subscription_id = os.getenv("AZURE_SUBSCRIPTION_ID")
-        resource_group = os.getenv("AZURE_AI_FOUNDRY_RESOURCE_GROUP")
-        endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "")
-        account_name = endpoint.split("//")[1].split(".")[0] if "//" in endpoint else ""
-        
-        # Fetch available deployments
-        async with get_deployment_service(subscription_id, resource_group, account_name) as service:
-            summary = await service.get_deployments_summary()
-            chat_models = summary.get("chat_models", [])
-        
-        # Create model config service
-        config_service = ModelConfigService(available_deployments=chat_models)
-        
-        # Get recommended models for this depth
-        recommended_models = config_service.get_available_models_for_depth(depth)
-        
-        # Get optimal config
-        model_config = config_service.get_model_config_for_depth(depth)
-        
-        # Get the depth config to extract preferred models
-        from .services.model_config_service import MODEL_CONFIGS_BY_DEPTH
-        depth_config = MODEL_CONFIGS_BY_DEPTH.get(depth, {})
-        
-        # Return config in the format expected by frontend
-        return {
-            "deployment_name": model_config.deployment_name,
-            "model_name": model_config.model_name,
-            "temperature": model_config.temperature,
-            "max_tokens": model_config.max_tokens,
-            "use_reasoning_model": model_config.use_reasoning_model,
-            "preferred_models": depth_config.get("preferred_models", []),
-            "depth": depth,
-            "recommended_models": recommended_models
-        }
-        
-    except Exception as e:
-        logger.error(f"Error fetching models for depth {depth}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to fetch models for depth: {str(e)}")
+    # Create model config service with the served model aliases
+    config_service = ModelConfigService(available_deployments=_deployment_catalog())
+
+    # Get recommended models for this depth
+    recommended_models = config_service.get_available_models_for_depth(depth)
+
+    # Get optimal config
+    model_config = config_service.get_model_config_for_depth(depth)
+
+    # Get the depth config to extract preferred models
+    depth_config = MODEL_CONFIGS_BY_DEPTH.get(depth, {})
+
+    # Return config in the format expected by frontend
+    return {
+        "deployment_name": model_config.deployment_name,
+        "model_name": model_config.model_name,
+        "temperature": model_config.temperature,
+        "max_tokens": model_config.max_tokens,
+        "use_reasoning_model": model_config.use_reasoning_model,
+        "preferred_models": depth_config.get("preferred_models", []),
+        "depth": depth,
+        "recommended_models": recommended_models
+    }
 
 
 # ============================================================
@@ -2708,320 +2375,261 @@ class ExportRequest(BaseModel):
     execution_id: str
     include_metadata: bool = True
 
+
+_EXPORT_FORMATS = {
+    "markdown": ("text/markdown", "md"),
+    "pdf": ("application/pdf", "pdf"),
+    "html": ("text/html", "html"),
+}
+
+
+def _export_title(topic: Optional[str]) -> str:
+    """Single-line, bounded document title derived from the research topic."""
+    title = " ".join((topic or "").split())
+    if not title:
+        return "Research Report"
+    return title if len(title) <= 120 else title[:117].rstrip() + "..."
+
+
+def _export_filename(title: str, extension: str) -> str:
+    """Header-safe download name (ASCII letters, digits, ``_`` and ``-`` only; bounded length)."""
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_")[:80] or "Research_Report"
+    return f"{stem}.{extension}"
+
+
 @app.post("/api/export/{format}")
 async def export_report(
     format: str,
-    request: ExportRequest
+    request: ExportRequest,
+    principal=Depends(current_principal),
 ):
-    """Export research report in specified format.
+    """Export one of the caller's research reports in the specified format.
     
     Args:
         format: Export format (markdown, pdf, html)
         request: Export request with execution_id and include_metadata
         
     Returns:
-        FileResponse with the exported file
+        FileResponse with the exported file (the temporary file is removed once it has been sent)
     """
+    if format not in _EXPORT_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid format. Must be one of: {', '.join(_EXPORT_FORMATS)}"
+        )
+    user_id = principal_user_id(principal)
+
     try:
-        # Validate format
-        valid_formats = ["markdown", "pdf", "html"]
-        if format not in valid_formats:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid format. Must be one of: {', '.join(valid_formats)}"
-            )
-        
-        # Get execution data - check active executions first, then Cosmos DB
-        execution_data = None
-        final_report = None
-        title = "Research Report"
-        
-        if request.execution_id in active_executions:
-            # Active execution - get from memory
-            execution_data = active_executions[request.execution_id]
-            final_report = execution_data.get("results", {}).get("final_report")
-            title = execution_data.get("topic", "Research Report")
+        # Active executions are held in memory; everything else is looked up in persistence. Either way the
+        # execution must belong to the caller (a foreign or missing one is a 404).
+        info = _owned_run_or_404(user_id, request.execution_id)
+        if info is not None:
+            final_report = (info.get("results") or info.get("result") or {}).get("final_report")
+            topic = (info.get("request") or {}).get("topic")
         else:
-            # Historical execution - load from Cosmos DB
-            try:
-                logger.info("Loading historical execution from Cosmos DB for export", execution_id=request.execution_id)
-                
-                from app.persistence.cosmos_memory import get_cosmos_store
-                cosmos = get_cosmos_store()
-                await cosmos.initialize()
-                
-                run = await cosmos.get_run(request.execution_id)
-                
-                if not run:
-                    raise HTTPException(status_code=404, detail=f"Execution {request.execution_id} not found")
-                
-                # Get final report from stored data
-                final_report = run.research_report
-                title = run.metadata.get("topic", "Research Report") if run.metadata else "Research Report"
-                
-                logger.info("Loaded historical execution for export", execution_id=request.execution_id)
-                
-            except HTTPException:
-                raise
-            except Exception as e:
-                logger.error("Error loading historical execution for export", execution_id=request.execution_id, error=str(e))
-                raise HTTPException(status_code=500, detail=f"Error loading execution: {str(e)}")
-        
+            run = await _persisted_run_or_404(user_id, request.execution_id)
+            final_report = run.research_report
+            topic = run.topic
+
         if not final_report:
             raise HTTPException(status_code=404, detail="No report content found for this execution")
-        
-        # Generate export ID
-        export_id = f"{request.execution_id}_{int(datetime.now().timestamp())}"
-        
-        # Get export service
+
+        title = _export_title(topic)
+        media_type, extension = _EXPORT_FORMATS[format]
+
+        # A random export id keeps caller-supplied text out of the temporary file name and makes
+        # concurrent exports of the same run independent of each other.
+        export_id = uuid.uuid4().hex
         export_service = get_export_service()
-        
-        # Export based on format
-        if format == "markdown":
-            file_path = await export_service.export_markdown(
-                report_content=final_report,
-                title=title,
-                export_id=export_id,
-                include_metadata=request.include_metadata
-            )
-            media_type = "text/markdown"
-            filename = f"{title.replace(' ', '_')}.md"
-            
-        elif format == "pdf":
-            file_path = await export_service.export_pdf(
-                report_content=final_report,
-                title=title,
-                export_id=export_id,
-                include_metadata=request.include_metadata
-            )
-            media_type = "application/pdf"
-            filename = f"{title.replace(' ', '_')}.pdf"
-            
-        elif format == "html":
-            file_path = await export_service.export_html(
-                report_content=final_report,
-                title=title,
-                export_id=export_id,
-                include_metadata=request.include_metadata
-            )
-            media_type = "text/html"
-            filename = f"{title.replace(' ', '_')}.html"
-        
-        logger.info(f"Export successful", format=format, export_id=export_id, file_path=file_path)
-        
-        # Return file as download - FileResponse automatically sets Content-Disposition when filename is provided
+        export_method = {
+            "markdown": export_service.export_markdown,
+            "pdf": export_service.export_pdf,
+            "html": export_service.export_html,
+        }[format]
+        file_path = await export_method(
+            report_content=final_report,
+            title=title,
+            export_id=export_id,
+            include_metadata=request.include_metadata
+        )
+
+        logger.info("Export successful", format=format, export_id=export_id)
+
+        # FileResponse sets Content-Disposition from ``filename``; the temporary file is deleted after it is sent
         return FileResponse(
             path=file_path,
             media_type=media_type,
-            filename=filename
+            filename=_export_filename(title, extension),
+            background=BackgroundTask(export_service.cleanup_export_file, file_path),
         )
-        
+
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Export failed", format=format, error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
+        logger.error("Export failed", format=format, error_type=type(e).__name__)
+        raise HTTPException(status_code=500, detail="Export failed")
 
 
 @app.websocket("/ws/research/{execution_id}")
 async def websocket_research_updates(websocket: WebSocket, execution_id: str):
-    """WebSocket endpoint for real-time research updates."""
+    """WebSocket endpoint for real-time research updates (authenticated; the caller's own executions only).
+
+    The handshake is authenticated before it is accepted: a failure closes it with policy-violation code 1008.
+    A browser cannot set an ``Authorization`` header on a WebSocket, so a browser client needs a token-forwarding
+    gateway or a handshake-ticket scheme; polling ``/api/research/status/{id}`` does not need a socket at all.
+    """
+    try:
+        principal = authenticate_request_headers(websocket.headers)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+    user_id = principal_user_id(principal)
+
     await websocket.accept()
-    websocket_connections.append(websocket)
+    subscribed = False
     
     try:
-        logger.info(f"WebSocket connected for execution {execution_id}")
+        logger.info("WebSocket connected", execution_id=execution_id)
         
-        # Check if this is an active execution
-        if execution_id not in active_executions:
-            # Historical execution - load from Cosmos DB and send complete state
-            logger.info(f"Loading historical execution from Cosmos DB for WebSocket", execution_id=execution_id)
-            
-            try:
-                from app.persistence.cosmos_memory import get_cosmos_store
-                cosmos = get_cosmos_store()
-                await cosmos.initialize()
-                
-                run = await cosmos.get_run(execution_id)
-                
-                if run:
-                    # Send initial status with historical data
-                    await websocket.send_json({
-                        "type": "status",
-                        "execution_id": execution_id,
-                        "status": run.status,
-                        "message": "Loaded historical execution"
-                    })
-                    
-                    # Send task details from execution_details if available
-                    if run.execution_details and "tasks" in run.execution_details:
-                        for task in run.execution_details["tasks"]:
-                            await websocket.send_json({
-                                "type": "task_update",
-                                "execution_id": execution_id,
-                                "task_id": task.get("task_number", 0),
-                                "task_name": task.get("name", "Unknown"),
-                                "status": task.get("status", "unknown"),
-                                "agent": task.get("agent", ""),
-                                "output": task.get("output", ""),
-                                "duration": task.get("duration")
-                            })
-                    
-                    # Send final completion status
-                    result_data = None
-                    if run.metadata:
-                        result_data = {
-                            "research_plan": run.metadata.get("research_plan", ""),
-                            "core_concepts": run.metadata.get("core_concepts", ""),
-                            "current_state": run.metadata.get("current_state", ""),
-                            "applications": run.metadata.get("applications", ""),
-                            "challenges": run.metadata.get("challenges", ""),
-                            "future_trends": run.metadata.get("future_trends", ""),
-                            "final_report": run.research_report or "",
-                            "executive_summary": run.summary or ""
-                        }
-                    
-                    await websocket.send_json({
-                        "type": "completed",
-                        "execution_id": execution_id,
-                        "status": run.status,
-                        "result": result_data,
-                        "error": run.error_message
-                    })
-                    
-                    # Keep connection open but don't send further updates
-                    while True:
-                        await asyncio.sleep(10)
-                else:
-                    await websocket.send_json({
-                        "type": "error",
-                        "execution_id": execution_id,
-                        "error": "Execution not found in active executions or history"
-                    })
-                    return
-                    
-            except Exception as e:
-                logger.error(f"Error loading historical execution", execution_id=execution_id, error=str(e))
-                await websocket.send_json({
-                    "type": "error",
-                    "execution_id": execution_id,
-                    "error": f"Failed to load execution: {str(e)}"
-                })
-                return
-        
-        # Active execution - original logic
-        exec_info = active_executions[execution_id]
-        
-        # Determine execution mode and send initial status
-        if "execution" in exec_info and hasattr(exec_info.get("execution"), 'status'):
-            # YAML workflow mode
-            execution = exec_info["execution"]
+        # The execution is either active in this process or persisted; either way it must belong to the caller,
+        # and a foreign execution is reported exactly like a missing one.
+        exec_info: Optional[Dict[str, Any]] = None
+        run: Optional[ResearchRun] = None
+        try:
+            exec_info = _owned_run_or_404(user_id, execution_id)
+            if exec_info is None:
+                run = await _persisted_run_or_404(user_id, execution_id)
+        except HTTPException as exc:
+            await websocket.send_json({
+                "type": "error",
+                "execution_id": execution_id,
+                "error": (
+                    "Research history is temporarily unavailable"
+                    if exc.status_code == 503
+                    else "Execution not found in active executions or history"
+                ),
+            })
+            await websocket.close()
+            return
+
+        if run is not None:
+            # Historical execution - send its complete state once
+            logger.info("Sending historical execution over WebSocket", execution_id=execution_id)
             await websocket.send_json({
                 "type": "status",
                 "execution_id": execution_id,
-                "status": execution.status.value,
-                "message": "Connected to execution updates"
+                "status": run.status,
+                "message": "Loaded historical execution"
             })
-        else:
-            # Code-based or MAF workflow mode
-            await websocket.send_json({
-                "type": "status",
+
+            # Send task details from execution_details if available
+            if run.execution_details and "tasks" in run.execution_details:
+                for task in run.execution_details["tasks"]:
+                    await websocket.send_json(sanitize_for_json({
+                        "type": "task_update",
+                        "execution_id": execution_id,
+                        "task_id": task.get("task_number", 0),
+                        "task_name": task.get("name", "Unknown"),
+                        "status": task.get("status", "unknown"),
+                        "agent": task.get("agent", ""),
+                        "output": task.get("output", ""),
+                        "duration": task.get("duration")
+                    }))
+
+            # Send final completion status
+            await websocket.send_json(sanitize_for_json({
+                "type": "completed",
                 "execution_id": execution_id,
-                "status": exec_info.get("status", "running"),
-                "message": "Connected to execution updates"
-            })
-        
-        # Keep connection alive and send updates
+                "status": run.status,
+                "result": _rehydrate_result(run),
+                "error": run.error_message
+            }))
+
+            # Keep the connection open (nothing further is sent) until the client closes it
+            while True:
+                await websocket.receive_text()
+
+        # Active execution: the sockets of this execution (all authenticated as its owner) also receive the
+        # completion broadcast from the background task
+        websocket_connections.setdefault(execution_id, []).append(websocket)
+        subscribed = True
+
+        await websocket.send_json({
+            "type": "status",
+            "execution_id": execution_id,
+            "status": exec_info.get("status", "running"),
+            "message": "Connected to execution updates"
+        })
+
+        # Keep connection alive and send updates until the execution reaches a terminal state
         while True:
-            if execution_id in active_executions:
-                exec_info = active_executions[execution_id]
-                
-                # Handle different execution modes
-                if "execution" in exec_info and hasattr(exec_info["execution"], 'tasks'):
-                    # YAML workflow mode - has execution object with tasks
-                    execution = exec_info["execution"]
-                    
-                    # Send task updates
-                    for task_id, task in execution.tasks.items():
-                        await websocket.send_json({
-                            "type": "task_update",
-                            "execution_id": execution_id,
-                            "task_id": task_id,
-                            "task_name": task.name,
-                            "status": task.status.value,
-                            "result": task.result if task.status == TaskStatus.SUCCESS else None
-                        })
-                    
-                    # Check if execution is complete
-                    if execution.status in [WorkflowStatus.SUCCESS, WorkflowStatus.FAILED, WorkflowStatus.CANCELLED]:
-                        await websocket.send_json({
-                            "type": "completed",
-                            "execution_id": execution_id,
-                            "status": execution.status.value,
-                            "result": execution.result,
-                            "error": execution.error
-                        })
-                        break
-                else:
-                    # Code-based or MAF workflow mode - dict-based structure
-                    status = exec_info.get("status", "running")
-                    
-                    # Send progress update
-                    await websocket.send_json({
-                        "type": "progress",
-                        "execution_id": execution_id,
-                        "status": status,
-                        "progress": exec_info.get("progress", 0.0),
-                        "current_task": exec_info.get("current_task"),
-                        "message": f"Progress: {exec_info.get('progress', 0):.1f}%"
-                    })
-                    
-                    # Check if execution is complete
-                    if status in ["success", "failed", "cancelled"]:
-                        await websocket.send_json({
-                            "type": "completed",
-                            "execution_id": execution_id,
-                            "status": status,
-                            "result": exec_info.get("result"),
-                            "error": exec_info.get("error")
-                        })
-                        break
+            exec_info = active_executions.get(execution_id)
+            if exec_info is None:
+                await websocket.close()
+                break
+
+            status = exec_info.get("status", "running")
+            progress = float(exec_info.get("progress") or 0.0)
+
+            # Send progress update
+            await websocket.send_json({
+                "type": "progress",
+                "execution_id": execution_id,
+                "status": status,
+                "progress": progress,
+                "current_task": exec_info.get("current_task"),
+                "message": f"Progress: {progress:.1f}%"
+            })
+
+            # Check if execution is complete
+            if status in _TERMINAL_STATUSES:
+                await websocket.send_json(sanitize_for_json({
+                    "type": "completed",
+                    "execution_id": execution_id,
+                    "status": status,
+                    "result": exec_info.get("results") or exec_info.get("result"),
+                    "error": exec_info.get("error")
+                }))
+                await websocket.close()
+                break
             
             await asyncio.sleep(1)
             
     except WebSocketDisconnect:
-        logger.info(f"WebSocket disconnected for execution {execution_id}")
+        logger.info("WebSocket disconnected", execution_id=execution_id)
     except Exception as e:
-        logger.error(f"WebSocket error", error=str(e))
+        logger.error("WebSocket error", error_type=type(e).__name__)
     finally:
-        if websocket in websocket_connections:
-            websocket_connections.remove(websocket)
+        if subscribed:
+            _unsubscribe(execution_id, websocket)
 
 
 async def save_execution_to_cosmos(execution_id: str, status: str, results: Dict[str, Any], execution_details: Optional[Dict[str, Any]] = None):
     """
-    Helper function to save execution results to Cosmos DB.
-    Works for all execution modes: workflow, code, maf-workflow.
+    Persist the outcome of an execution on its research run (repository: Cosmos DB through the shared store).
+    Works for both execution paths: the GA workflow graph (``workflow``/``maf-workflow``) and the code pipeline.
+    A persistence failure is logged (error type only) and never fails the research run itself.
     """
     try:
         exec_info = active_executions.get(execution_id, {})
         run_id = exec_info.get("run_id")
         session_id = exec_info.get("session_id")
-        
-        logger.info(f"💾 Saving execution to Cosmos DB: execution_id={execution_id}, run_id={run_id}, status={status}")
-        
+
+        logger.info("Saving execution", execution_id=execution_id, status=status)
+
         if not run_id or not session_id:
-            logger.warning(f"⚠️ Cannot save - missing run_id or session_id: run_id={run_id}, session_id={session_id}")
+            logger.warning("Cannot save the execution: it has no persisted run (persistence is not configured)")
             return
-        
-        from app.persistence.cosmos_memory import get_cosmos_store
-        cosmos = get_cosmos_store()
-        
+
+        if repository is None:
+            logger.warning("Cannot save the execution: research persistence is not configured")
+            return
+
         # Prepare update data
         update_data = {
             "status": "completed" if status in ["success", "completed"] else "failed",
             "progress": 100.0 if status in ["success", "completed"] else exec_info.get("progress", 0),
-            "completed_at": datetime.now(timezone.utc),
+            "completed_at": utc_now(),
         }
         
         # Add execution details if provided (from workflow mode)
@@ -3050,11 +2658,6 @@ async def save_execution_to_cosmos(execution_id: str, status: str, results: Dict
                     result_keys=list(safe_results.keys()),
                     has_nested_result="result" in safe_results,
                     has_metadata="metadata" in safe_results
-                )
-                logger.debug(
-                    "Sanitized research results",
-                    result_keys=list(safe_results.keys()),
-                    execution_id=execution_id
                 )
 
                 def collect_candidate_dicts(root: Any) -> List[Dict[str, Any]]:
@@ -3200,192 +2803,112 @@ async def save_execution_to_cosmos(execution_id: str, status: str, results: Dict
         # Add completed tasks from exec_info
         if "completed_tasks" in exec_info:
             update_data["completed_tasks"] = sanitize_for_json(exec_info["completed_tasks"])
+
+        # A failed run keeps its (content-free) failure text so a reload of the history shows why it failed
+        if update_data["status"] == "failed" and exec_info.get("error"):
+            update_data["error_message"] = str(exec_info["error"])[:500]
         
-        await cosmos.update_run(run_id, update_data)
-        logger.info(f"✅ Saved execution to Cosmos DB successfully", run_id=run_id, status=update_data["status"])
+        await repository.update_run(run_id, update_data)
+        logger.info("Saved execution", execution_id=execution_id, status=update_data["status"])
         
     except Exception as e:
-        logger.error(f"❌ Failed to save execution to Cosmos DB: {e}", exc_info=True)
+        logger.error("Failed to save the execution", execution_id=execution_id, error_type=type(e).__name__)
 
 
-async def monitor_execution(execution_id: str):
-    """Background task to monitor workflow execution and broadcast updates."""
+def _elapsed_seconds(started_iso: Optional[str]) -> Optional[float]:
+    """Seconds since an ISO-8601 start time (``None`` when it cannot be read)."""
+    if not started_iso:
+        return None
     try:
-        logger.info(f"🔍 Starting monitor_execution for execution_id={execution_id}")
-        
-        if not workflow_engine:
-            logger.error("Workflow engine not available for monitoring")
-            return
-        
-        execution_complete = False
-        
-        # Get the workflow execution ID (stored when workflow was started)
-        exec_info = active_executions.get(execution_id, {})
-        workflow_execution_id = exec_info.get("workflow_execution_id", execution_id)
-        
-        logger.info(f"🔍 Monitoring workflow_execution_id={workflow_execution_id} for execution_id={execution_id}")
-        
-        while not execution_complete:
-            try:
-                # Get status from workflow engine using workflow_execution_id
-                status = await workflow_engine.get_execution_status(workflow_execution_id)
-                execution = await workflow_engine.get_execution(workflow_execution_id)
-                
-                if not status:
-                    logger.warning(f"No status found for workflow_execution_id {workflow_execution_id}")
-                    await asyncio.sleep(2)
-                    continue
-                
-                workflow_status = status.get("status", "").lower()
-                
-                # Update ResearchRun progress in Cosmos DB periodically
-                try:
-                    exec_info = active_executions.get(execution_id, {})
-                    run_id = exec_info.get("run_id")
-                    
-                    if run_id:
-                        from app.persistence.cosmos_memory import get_cosmos_store
-                        cosmos = get_cosmos_store()
-                        
-                        progress_update = {
-                            "status": "running",
-                            "progress": status.get("progress", 0),
-                        }
-                        
-                        # Add task execution details if available
-                        if execution and hasattr(execution, 'task_executions'):
-                            task_list = execution.task_executions if isinstance(execution.task_executions, list) else list(execution.task_executions.values())
-                            completed_tasks = [
-                                t.task_name if hasattr(t, 'task_name') else str(t)
-                                for t in task_list
-                                if hasattr(t, 'status') and str(t.status).lower() in ["completed", "success"]
-                            ]
-                            if completed_tasks:
-                                progress_update["completed_tasks"] = completed_tasks
-                        
-                        await cosmos.update_run(run_id, progress_update)
-                except Exception as e:
-                    logger.debug(f"Failed to update progress in Cosmos DB: {e}")
-                
-                # Broadcast updates to all connected WebSocket clients
-                for ws in websocket_connections[:]:
-                    try:
-                        update_data = {
-                            "type": "progress",
-                            "execution_id": execution_id,
-                            "status": workflow_status,
-                            "progress": status.get("progress", 0),
-                            "completed_tasks": status.get("completed_tasks", 0),
-                            "total_tasks": status.get("total_tasks", 0)
-                        }
-                        
-                        # Add task details if available
-                        if execution and hasattr(execution, 'task_executions'):
-                            task_list = execution.task_executions if isinstance(execution.task_executions, list) else list(execution.task_executions.values())
-                            update_data["tasks"] = []
-                            for t in task_list:
-                                update_data["tasks"].append({
-                                    "name": t.task_name if hasattr(t, 'task_name') else str(t),
-                                    "status": str(t.status).lower() if hasattr(t, 'status') else "unknown"
-                                })
-                        
-                        await ws.send_json(update_data)
-                    except Exception as e:
-                        logger.warning(f"Failed to send WebSocket update", error=str(e))
-                        if ws in websocket_connections:
-                            websocket_connections.remove(ws)
-                
-                # Check if complete
-                if workflow_status in ["success", "failed", "cancelled", "workflowstatus.success"]:
-                    execution_complete = True
-                    logger.info(f"✅ Execution {execution_id} completed with status {workflow_status}")
-                    
-                    # Extract execution details for Cosmos DB
-                    try:
-                        # Extract ALL execution details
-                        execution_details = {
-                            "workflow_name": execution.workflow_name if hasattr(execution, 'workflow_name') else None,
-                            "workflow_status": workflow_status,
-                            "start_time": execution.start_time.isoformat() if hasattr(execution, 'start_time') and execution.start_time else None,
-                            "end_time": execution.end_time.isoformat() if hasattr(execution, 'end_time') and execution.end_time else None,
-                            "duration": execution.duration if hasattr(execution, 'duration') else None,
-                            "total_tasks": status.get("total_tasks", 0),
-                            "completed_tasks_count": status.get("completed_tasks", 0),
-                        }
-                        
-                        # Extract task execution details
-                        task_details = []
-                        if hasattr(execution, 'task_executions'):
-                            task_list = execution.task_executions if isinstance(execution.task_executions, list) else list(execution.task_executions.values())
-                            for t in task_list:
-                                task_info = {
-                                    "task_name": t.task_name if hasattr(t, 'task_name') else str(t),
-                                    "status": str(t.status) if hasattr(t, 'status') else "unknown",
-                                    "start_time": t.start_time.isoformat() if hasattr(t, 'start_time') and t.start_time else None,
-                                    "end_time": t.end_time.isoformat() if hasattr(t, 'end_time') and t.end_time else None,
-                                    "duration": t.duration if hasattr(t, 'duration') else None,
-                                    "agent": t.agent if hasattr(t, 'agent') else None,
-                                    "error": t.error if hasattr(t, 'error') else None,
-                                }
-                                if hasattr(t, 'output'):
-                                    task_info["output"] = t.output
-                                elif hasattr(t, 'result'):
-                                    task_info["result"] = t.result
-                                task_details.append(task_info)
-                        
-                        execution_details["tasks"] = task_details
-                        
-                        # Get final results
-                        final_results = {}
-                        if hasattr(execution, 'variables') and execution.variables:
-                            final_results = execution.variables
-                        elif hasattr(execution, 'output_variables'):
-                            final_results = execution.output_variables
-                        
-                        # Save to Cosmos DB
-                        await save_execution_to_cosmos(
-                            execution_id=execution_id,
-                            status=workflow_status,
-                            results=final_results,
-                            execution_details=execution_details
-                        )
-                        
-                    except Exception as e:
-                        logger.error(f"❌ Failed to save workflow execution to Cosmos DB: {e}", exc_info=True)
-                    
-                    break
-                
-            except Exception as e:
-                logger.error(f"Error in monitoring loop", execution_id=execution_id, error=str(e))
-                break
-            
-            await asyncio.sleep(2)
-        
-    except Exception as e:
-        logger.error(f"Error monitoring execution {execution_id}", error=str(e))
+        started = datetime.fromisoformat(started_iso)
+    except ValueError:
+        return None
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return max(0.0, (utc_now() - started).total_seconds())
+
+
+def _task_rows(completed_tasks: List[str]) -> List[Dict[str, Any]]:
+    """``execution_details`` task rows for the executors that completed (the UI's task list)."""
+    return [
+        {
+            "task_number": index,
+            "name": executor_id,
+            "status": "completed",
+            "agent": executor_id,
+            "output": "",  # the graph does not keep per-executor output
+            "duration": None,
+        }
+        for index, executor_id in enumerate(completed_tasks, 1)
+    ]
+
+
+async def _record_failed_execution(execution_id: str, error_text: str, execution_mode: str) -> None:
+    """Mark an execution failed, persist it and tell its sockets (content-free ``error_text`` only)."""
+    exec_info = active_executions.get(execution_id)
+    if exec_info is None:
+        return
+
+    exec_info["status"] = "failed"
+    exec_info["end_time"] = utc_now().isoformat()
+    exec_info["current_task"] = "Failed"
+    exec_info["error"] = error_text
+    duration = _elapsed_seconds(exec_info.get("start_time"))
+    if duration is not None:
+        exec_info["duration"] = duration
+
+    completed_tasks = list(exec_info.get("completed_tasks", []))
+    execution_details = {
+        "tasks": _task_rows(completed_tasks)
+        + [
+            {
+                "task_number": len(completed_tasks) + 1,
+                "name": "workflow",
+                "status": "failed",
+                "agent": execution_mode,
+                "output": error_text,
+            }
+        ],
+        "execution_mode": execution_mode,
+        "error": error_text,
+    }
+
+    await save_execution_to_cosmos(
+        execution_id=execution_id,
+        status="failed",
+        results={"error": error_text},
+        execution_details=execution_details,
+    )
+    await broadcast_to_execution(
+        execution_id,
+        {"type": "error", "execution_id": execution_id, "status": "failed", "error": error_text},
+    )
 
 
 async def execute_maf_workflow_research_task(
     execution_id: str,
     topic: str,
     max_sources: int,
-    document_context_data: Optional[Dict[str, Any]] = None
+    document_context_data: Optional[Dict[str, Any]] = None,
+    model_deployment: Optional[str] = None
 ):
-    """Background task to execute MAF graph-based workflow research."""
+    """Background task to execute the GA graph-based research workflow (planner, researchers, synthesizer, reviewer, summarizer)."""
+    execution_mode = (active_executions.get(execution_id, {}).get("metadata") or {}).get("execution_mode", "maf-workflow")
     try:
-        logger.info(f"Starting MAF workflow research execution", execution_id=execution_id, topic=topic)
+        logger.info("Starting MAF workflow research execution", execution_id=execution_id, topic_chars=len(topic or ""))
+
+        if research_runtime is None:
+            raise ResearchConfigError("Research model access is not configured")
         
         # Extract document context if available
         document_context = ""
         document_sources = []
-        has_documents = False
         
         if document_context_data:
             document_context = document_context_data.get("document_context", "")
             document_sources = document_context_data.get("document_sources", [])
-            has_documents = len(document_context) > 0
             logger.info(
-                f"📄 MAF workflow will include document context",
+                "MAF workflow will include document context",
                 doc_words=document_context_data.get("document_stats", {}).get("total_words", 0),
                 doc_pages=document_context_data.get("document_stats", {}).get("total_pages", 0)
             )
@@ -3394,24 +2917,6 @@ async def execute_maf_workflow_research_task(
         if execution_id in active_executions:
             active_executions[execution_id]["progress"] = 0.0
             active_executions[execution_id]["current_task"] = "Initializing MAF workflow..."
-        
-        # Get Azure OpenAI and Tavily clients
-        azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
-        azure_api_key = os.getenv("AZURE_OPENAI_API_KEY")
-        azure_deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT", "chat4o")
-        tavily_api_key = os.getenv("TAVILY_API_KEY")
-        
-        if not all([azure_endpoint, azure_api_key, tavily_api_key]):
-            raise ValueError("Missing required API credentials for MAF workflow")
-        
-        # Create clients
-        azure_client = AzureOpenAI(
-            azure_endpoint=azure_endpoint,
-            api_key=azure_api_key,
-            api_version="2024-08-01-preview"
-        )
-        
-        tavily_client = TavilyClient(api_key=tavily_api_key)
         
         # Update progress
         if execution_id in active_executions:
@@ -3433,14 +2938,25 @@ async def execute_maf_workflow_research_task(
                 active_executions[execution_id]["progress"] = progress
                 active_executions[execution_id]["current_task"] = f"Completed: {executor_id}"
                 active_executions[execution_id]["completed_tasks"].append(executor_id)
+                await broadcast_to_execution(
+                    execution_id,
+                    {
+                        "type": "progress",
+                        "execution_id": execution_id,
+                        "status": "running",
+                        "progress": progress,
+                        "current_task": f"Completed: {executor_id}",
+                        "message": f"Progress: {progress:.1f}%",
+                    },
+                )
         
         # Execute MAF workflow with multi-query configuration
         results = await maf_workflow.execute_maf_workflow_research(
             topic=topic,
             execution_id=execution_id,
-            azure_client=azure_client,
-            tavily_api_key=tavily_api_key,  # Pass API key instead of client
-            model=azure_deployment,
+            runtime=research_runtime,
+            tavily_service=tavily_service,
+            model=model_deployment,
             max_sources=max_sources,
             queries_per_area=2,  # Multi-query deep research
             results_per_query=5,
@@ -3449,130 +2965,70 @@ async def execute_maf_workflow_research_task(
             document_sources=document_sources
         )
         
+        succeeded = results.get("status") == "completed"
+        safe_results = sanitize_for_json(results)
+
         # Update execution status with results
         if execution_id in active_executions:
-            active_executions[execution_id]["status"] = results.get("status", "success")
-            active_executions[execution_id]["progress"] = 100.0
-            active_executions[execution_id]["current_task"] = "Completed"
-            active_executions[execution_id]["end_time"] = datetime.now().isoformat()
-            active_executions[execution_id]["result"] = results
+            exec_info = active_executions[execution_id]
+            exec_info["result"] = safe_results
+            exec_info["results"] = safe_results
+
+            if not succeeded:
+                # A failed or empty run is reported as failed with its (content-free) reason - never as a
+                # completed run with an empty report.
+                error_text = str(results.get("error") or "The research workflow produced no report")
+                logger.error("MAF workflow research did not complete", execution_id=execution_id, status=results.get("status"))
+                await _record_failed_execution(execution_id, error_text, execution_mode)
+                return
+
+            exec_info["status"] = "completed"
+            exec_info["progress"] = 100.0
+            exec_info["current_task"] = "Completed"
+            exec_info["end_time"] = utc_now().isoformat()
             
-            start_time = datetime.fromisoformat(active_executions[execution_id]["start_time"])
-            duration = (datetime.now() - start_time).total_seconds()
-            active_executions[execution_id]["duration"] = duration
+            duration = _elapsed_seconds(exec_info.get("start_time"))
+            exec_info["duration"] = duration
             
             # Build execution_details from completed_tasks
-            exec_info = active_executions[execution_id]
             completed_tasks = exec_info.get("completed_tasks", [])
             
             execution_details = {
-                "tasks": [],
+                "tasks": _task_rows(list(completed_tasks)),
                 "total_duration": duration,
-                "execution_mode": "maf-workflow"
+                "execution_mode": execution_mode
             }
-            
-            # Map completed executors to task details
-            for i, executor_id in enumerate(completed_tasks, 1):
-                execution_details["tasks"].append({
-                    "task_number": i,
-                    "name": executor_id,
-                    "status": "completed",
-                    "agent": executor_id,
-                    "output": "",  # MAF workflow doesn't provide per-executor output
-                    "duration": None
-                })
             
             # Save to Cosmos DB with execution details
             await save_execution_to_cosmos(
                 execution_id=execution_id,
-                status=results.get("status", "success"),
-                results=results,
+                status="completed",
+                results=safe_results,
                 execution_details=execution_details
             )
             
-            # Broadcast completion to WebSocket clients
-            for ws in websocket_connections[:]:
-                try:
-                    await ws.send_json({
-                        "type": "complete",
-                        "execution_id": execution_id,
-                        "status": results.get("status", "success"),
-                        "results": results
-                    })
-                except Exception as e:
-                    logger.warning(f"Failed to send completion WebSocket update", error=str(e))
-                    if ws in websocket_connections:
-                        websocket_connections.remove(ws)
+            # Broadcast completion to this execution's WebSocket clients
+            await broadcast_to_execution(
+                execution_id,
+                {
+                    "type": "complete",
+                    "execution_id": execution_id,
+                    "status": "completed",
+                    "results": safe_results
+                },
+            )
         
-        logger.info(f"MAF workflow research completed", execution_id=execution_id, status=results.get("status"))
+        logger.info("MAF workflow research completed", execution_id=execution_id, status=results.get("status"))
         
     except Exception as e:
-        logger.error(f"Error in MAF workflow research execution", execution_id=execution_id, error=str(e))
-        
-        # Update execution status with error
-        if execution_id in active_executions:
-            active_executions[execution_id]["status"] = "failed"
-            active_executions[execution_id]["end_time"] = datetime.now().isoformat()
-            active_executions[execution_id]["error"] = str(e)
-            
-            # Build execution_details for failed execution
-            exec_info = active_executions[execution_id]
-            completed_tasks = exec_info.get("completed_tasks", [])
-            current_task = exec_info.get("current_task")
-            
-            execution_details = {
-                "tasks": [],
-                "execution_mode": "maf-workflow",
-                "error": str(e)
-            }
-            
-            # Add completed executors
-            for i, executor_id in enumerate(completed_tasks, 1):
-                execution_details["tasks"].append({
-                    "task_number": i,
-                    "name": executor_id,
-                    "status": "completed",
-                    "agent": executor_id,
-                    "output": ""
-                })
-            
-            # Add current task as failed
-            if current_task and current_task != "Initializing MAF workflow...":
-                execution_details["tasks"].append({
-                    "task_number": len(completed_tasks) + 1,
-                    "name": current_task,
-                    "status": "failed",
-                    "agent": "maf-workflow",
-                    "output": f"Error: {str(e)}"
-                })
-            
-            # Save error to Cosmos DB with execution details
-            await save_execution_to_cosmos(
-                execution_id=execution_id,
-                status="failed",
-                results={"error": str(e)},
-                execution_details=execution_details
-            )
-            
-            # Broadcast error to WebSocket clients
-            for ws in websocket_connections[:]:
-                try:
-                    await ws.send_json({
-                        "type": "error",
-                        "execution_id": execution_id,
-                        "status": "failed",
-                        "error": str(e)
-                    })
-                except Exception as e2:
-                    logger.warning(f"Failed to send error WebSocket update", error=str(e2))
-                    if ws in websocket_connections:
-                        websocket_connections.remove(ws)
+        logger.error("Error in MAF workflow research execution", execution_id=execution_id, error_type=type(e).__name__)
+        await _record_failed_execution(execution_id, _safe_error_text(e), execution_mode)
 
 
 async def execute_code_based_research(
     execution_id: str,
     registry: AgentRegistry,
-    orchestrator_instance: MagenticOrchestrator,
+    orchestrator_instance: ResearchOrchestrator,
     topic: str,
     depth: str,
     max_sources: int,
@@ -3582,7 +3038,7 @@ async def execute_code_based_research(
 ):
     """Background task to execute code-based (programmatic) research with orchestrator."""
     try:
-        logger.info(f"Starting code-based research execution with orchestrator", execution_id=execution_id, topic=topic)
+        logger.info("Starting code-based research execution with orchestrator", execution_id=execution_id, topic_chars=len(topic or ""))
         
         # Call the programmatic execution function with orchestrator
         results = await execute_research_programmatically(
@@ -3596,19 +3052,20 @@ async def execute_code_based_research(
             document_context_data=document_context_data,
             model_deployment=model_deployment
         )
+        safe_results = sanitize_for_json(results)
         
         # Update execution status with results
         if execution_id in active_executions:
-            active_executions[execution_id]["status"] = "success"  # Use 'success' to match workflow engine
-            active_executions[execution_id]["end_time"] = datetime.now().isoformat()
-            active_executions[execution_id]["results"] = results
+            exec_info = active_executions[execution_id]
+            exec_info["status"] = "success"  # the UI and the persistence step accept 'success' and 'completed'
+            exec_info["end_time"] = utc_now().isoformat()
+            exec_info["result"] = safe_results
+            exec_info["results"] = safe_results
             
-            start_time = datetime.fromisoformat(active_executions[execution_id]["start_time"])
-            duration = (datetime.now() - start_time).total_seconds()
-            active_executions[execution_id]["duration"] = duration
+            duration = _elapsed_seconds(exec_info.get("start_time"))
+            exec_info["duration"] = duration
             
             # Build execution_details from completed_tasks and results
-            exec_info = active_executions[execution_id]
             completed_tasks = exec_info.get("completed_tasks", [])
             
             # Create execution details with task breakdown
@@ -3645,28 +3102,33 @@ async def execute_code_based_research(
             
             phase3_combined_output = "\n\n".join(phase3_outputs) if phase3_outputs else results.get("final_report", "")
             
+            # The completed task names carry run-specific counts ("... (12 unique sources)"), so they are
+            # matched by their phase prefix.
             task_mapping = {
-                "Phase 1: Research Planning (sequential)": {
+                "Phase 1": {
                     "agent": "planner",
                     "output": results.get("research_plan", "")
                 },
-                "Phase 2: Concurrent Investigation (ConcurrentPattern)": {
+                "Phase 2": {
                     "agent": "researcher (concurrent)",
                     "output": phase2_combined_output
                 },
-                "Phase 3-6: Synthesis, Validation, Finalization, Summarization (sequential)": {
+                "Phase 3-6": {
                     "agent": "writer → reviewer → summarizer",
                     "output": phase3_combined_output
                 }
             }
             
             for i, task_name in enumerate(completed_tasks, 1):
-                task_info = task_mapping.get(task_name, {})
+                task_info = next(
+                    (info for prefix, info in task_mapping.items() if str(task_name).startswith(prefix)),
+                    {},
+                )
                 execution_details["tasks"].append({
                     "task_number": i,
                     "name": task_name,
                     "status": "completed",
-                    "agent": task_info.get("agent", "unknown"),
+                    "agent": task_info.get("agent", "code-based"),
                     "output": task_info.get("output", ""),
                     "duration": None  # Code mode doesn't track per-task duration
                 })
@@ -3675,87 +3137,26 @@ async def execute_code_based_research(
             await save_execution_to_cosmos(
                 execution_id=execution_id,
                 status="success",
-                results=results,
+                results=safe_results,
                 execution_details=execution_details
             )
             
-            # Broadcast completion to WebSocket clients
-            for ws in websocket_connections[:]:
-                try:
-                    await ws.send_json({
-                        "type": "complete",
-                        "execution_id": execution_id,
-                        "status": "success",
-                        "results": results
-                    })
-                except Exception as e:
-                    logger.warning(f"Failed to send completion WebSocket update", error=str(e))
-                    if ws in websocket_connections:
-                        websocket_connections.remove(ws)
+            # Broadcast completion to this execution's WebSocket clients
+            await broadcast_to_execution(
+                execution_id,
+                {
+                    "type": "complete",
+                    "execution_id": execution_id,
+                    "status": "success",
+                    "results": safe_results
+                },
+            )
         
-        logger.info(f"Code-based research completed successfully", execution_id=execution_id)
+        logger.info("Code-based research completed successfully", execution_id=execution_id)
         
     except Exception as e:
-        logger.error(f"Error in code-based research execution", execution_id=execution_id, error=str(e))
-        
-        # Update execution status with error
-        if execution_id in active_executions:
-            active_executions[execution_id]["status"] = "failed"
-            active_executions[execution_id]["end_time"] = datetime.now().isoformat()
-            active_executions[execution_id]["error"] = str(e)
-            
-            # Build execution_details even for failed executions
-            exec_info = active_executions[execution_id]
-            completed_tasks = exec_info.get("completed_tasks", [])
-            current_task = exec_info.get("current_task")
-            
-            execution_details = {
-                "tasks": [],
-                "execution_mode": "code",
-                "error": str(e)
-            }
-            
-            # Add completed tasks
-            for i, task_name in enumerate(completed_tasks, 1):
-                execution_details["tasks"].append({
-                    "task_number": i,
-                    "name": task_name,
-                    "status": "completed",
-                    "agent": "code-based",
-                    "output": ""
-                })
-            
-            # Add current task as failed
-            if current_task:
-                execution_details["tasks"].append({
-                    "task_number": len(completed_tasks) + 1,
-                    "name": current_task,
-                    "status": "failed",
-                    "agent": "code-based",
-                    "output": f"Error: {str(e)}"
-                })
-            
-            # Save error to Cosmos DB with execution details
-            await save_execution_to_cosmos(
-                execution_id=execution_id,
-                status="failed",
-                results={"error": str(e)},
-                execution_details=execution_details
-            )
-            
-            # Broadcast error to WebSocket clients
-            for ws in websocket_connections[:]:
-                try:
-                    await ws.send_json({
-                        "type": "error",
-                        "execution_id": execution_id,
-                        "status": "failed",
-                        "error": str(e)
-                    })
-                except Exception as e2:
-                    logger.warning(f"Failed to send error WebSocket update", error=str(e2))
-                    if ws in websocket_connections:
-                        websocket_connections.remove(ws)
+        logger.error("Error in code-based research execution", execution_id=execution_id, error_type=type(e).__name__)
+        await _record_failed_execution(execution_id, _safe_error_text(e), "code")
 
 
 # Mount static files (frontend build) if they exist

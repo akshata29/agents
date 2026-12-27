@@ -1,0 +1,4 @@
+-r ../backend/requirements.txt
+../../accelerator_common[m365]
+aiohttp>=3.10.0,<4
+python-dotenv>=1.0.1,<2

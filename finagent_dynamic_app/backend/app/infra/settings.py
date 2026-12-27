@@ -7,7 +7,10 @@ Loads environment variables and provides typed configuration.
 import os
 from typing import Optional, List, Union
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
+from dotenv import dotenv_values
+
+from accelerator_common.observability import ObservabilitySettings
 
 
 class Settings(BaseSettings):
@@ -24,27 +27,27 @@ class Settings(BaseSettings):
     azure_ai_project_endpoint: Optional[str] = Field(default=None, alias="AZURE_AI_PROJECT_ENDPOINT")
     azure_ai_model_deployment_name: Optional[str] = Field(default=None, alias="AZURE_AI_MODEL_DEPLOYMENT_NAME")
 
-    # Azure OpenAI (legacy fallback)
+    # Azure OpenAI (legacy endpoint/deployment hints only). There is deliberately no API-key
+    # setting: every model call is keyless Entra (P02-T02), so a leaked key variable is ignored
+    # (``extra="ignore"``) rather than parsed.
     azure_openai_endpoint: Optional[str] = Field(default=None, alias="AZURE_OPENAI_ENDPOINT")
-    azure_openai_api_key: Optional[str] = Field(default=None, alias="AZURE_OPENAI_API_KEY")
     azure_openai_deployment: Optional[str] = Field(default=None, alias="AZURE_OPENAI_DEPLOYMENT")
-    azure_openai_api_version: Optional[str] = Field(default="2024-08-01-preview", alias="AZURE_OPENAI_API_VERSION")
+    azure_openai_api_version: Optional[str] = Field(default="2025-04-01-preview", alias="AZURE_OPENAI_API_VERSION")
+
+    # Reasoning-class model roles (P01-T01). Caldova GA aliases; override per environment.
+    # These replace the retired hard-coded per-agent deployment names.
+    model_planner: str = Field(default="gpt-5.4", alias="MODEL_PLANNER")
+    model_specialist: str = Field(default="gpt-5.4", alias="MODEL_SPECIALIST")
+    model_synthesizer: str = Field(default="gpt-5.6-sol", alias="MODEL_SYNTHESIZER")
+    model_fast: str = Field(default="gpt-5.4-mini", alias="MODEL_FAST")
+    model_router: str = Field(default="model-router", alias="MODEL_ROUTER")
     
     # Azure API Management (APIM) AI Gateway
     apim_enabled: bool = Field(default=False, alias="APIM_ENABLED")
     apim_gateway_url: Optional[str] = Field(default=None, alias="APIM_GATEWAY_URL")
-    apim_subscription_key: Optional[str] = Field(default=None, alias="APIM_SUBSCRIPTION_KEY")
-    apim_subscription_header: str = Field(default="Ocp-Apim-Subscription-Key", alias="APIM_SUBSCRIPTION_HEADER")
-    
-    # Entra Agent ID for APIM authentication
-    entra_agent_id_enabled: bool = Field(default=False, alias="ENTRA_AGENT_ID_ENABLED")
-    entra_agent_tenant_id: Optional[str] = Field(default=None, alias="ENTRA_AGENT_TENANT_ID")
-    entra_agent_client_id: Optional[str] = Field(default=None, alias="ENTRA_AGENT_CLIENT_ID")
-    entra_agent_client_secret: Optional[str] = Field(default=None, alias="ENTRA_AGENT_CLIENT_SECRET")
-    entra_agent_scope: str = Field(
-        default="https://cognitiveservices.azure.com/.default",
-        alias="ENTRA_AGENT_SCOPE"
-    )
+    # Keyless gateway token scope (P02-T02): "<gateway-app-id>/.default", or an audience to derive it from.
+    apim_audience_scope: Optional[str] = Field(default=None, alias="APIM_AUDIENCE_SCOPE")
+    apim_gateway_audience: Optional[str] = Field(default=None, alias="APIM_GATEWAY_AUDIENCE")
     
     # APIM Feature Flags
     apim_enable_load_balancing: bool = Field(default=True, alias="APIM_ENABLE_LOAD_BALANCING")
@@ -55,7 +58,6 @@ class Settings(BaseSettings):
     
     # APIM Monitoring
     apim_log_analytics_workspace_id: Optional[str] = Field(default=None, alias="APIM_LOG_ANALYTICS_WORKSPACE_ID")
-    apim_application_insights_key: Optional[str] = Field(default=None, alias="APIM_APPLICATION_INSIGHTS_KEY")
     apim_debug_mode: bool = Field(default=False, alias="APIM_DEBUG_MODE")
     apim_log_request_body: bool = Field(default=False, alias="APIM_LOG_REQUEST_BODY")
     apim_log_response_body: bool = Field(default=False, alias="APIM_LOG_RESPONSE_BODY")
@@ -63,12 +65,46 @@ class Settings(BaseSettings):
     # Financial Data APIs
     fmp_api_key: Optional[str] = Field(default=None, alias="FMP_API_KEY")
     yahoo_finance_enabled: bool = Field(default=True, alias="YAHOO_FINANCE_ENABLED")
-    yahoo_finance_mcp_url: str = Field(default="http://localhost:8001/sse", alias="YAHOO_FINANCE_MCP_URL")
+    yahoo_finance_mcp_url: str = Field(default="http://127.0.0.1:8001/mcp", alias="YAHOO_FINANCE_MCP_URL")
+    mcp_api_key: Optional[SecretStr] = Field(default=None, alias="MCP_API_KEY")
     sec_api_key: Optional[str] = Field(default=None, alias="SEC_API_KEY")
     sec_user_agent: str = Field(
         default="FinAgent Research Bot contact@example.com",
         alias="SEC_USER_AGENT"
     )
+
+    # Optional IQ services. Names identify existing, separately authorized resources.
+    iq_foundry_endpoint: Optional[str] = Field(default=None, alias="IQ_FOUNDRY_ENDPOINT")
+    iq_foundry_knowledge_base: Optional[str] = Field(default=None, alias="IQ_FOUNDRY_KNOWLEDGE_BASE")
+    iq_foundry_knowledge_source: Optional[str] = Field(default=None, alias="IQ_FOUNDRY_KNOWLEDGE_SOURCE")
+    iq_foundry_content_field: str = Field(default="content", alias="IQ_FOUNDRY_CONTENT_FIELD")
+    iq_language_endpoint: Optional[str] = Field(default=None, alias="IQ_LANGUAGE_ENDPOINT")
+    iq_content_safety_endpoint: Optional[str] = Field(default=None, alias="IQ_CONTENT_SAFETY_ENDPOINT")
+    iq_principal_hmac_secret: Optional[SecretStr] = Field(default=None, alias="IQ_PRINCIPAL_HMAC_SECRET")
+    iq_principal_hmac_secret_uri: Optional[str] = Field(default=None, alias="IQ_PRINCIPAL_HMAC_SECRET_URI")
+    iq_citations_container: Optional[str] = Field(default=None, alias="IQ_CITATIONS_CONTAINER")
+    iq_citation_colocation_approval: Optional[str] = Field(default=None, alias="IQ_CITATION_COLOCATION_APPROVAL")
+    iq_obo_client_id: Optional[str] = Field(default=None, alias="IQ_OBO_CLIENT_ID")
+    iq_obo_managed_identity_client_id: Optional[str] = Field(default=None, alias="IQ_OBO_MANAGED_IDENTITY_CLIENT_ID")
+    iq_local_public_client_enabled: bool = Field(default=False, alias="IQ_LOCAL_PUBLIC_CLIENT_ENABLED")
+    iq_local_public_client_approval_ref: Optional[str] = Field(default=None, alias="IQ_LOCAL_PUBLIC_CLIENT_APPROVAL_REF")
+    iq_work_approved_paths: Optional[str] = Field(default=None, alias="IQ_WORK_APPROVED_PATHS")
+    iq_work_retrieval_scope_url: Optional[str] = Field(default=None, alias="IQ_WORK_RETRIEVAL_SCOPE_URL")
+    iq_work_retrieval_preview_acceptance_id: Optional[str] = Field(
+        default=None, alias="IQ_WORK_RETRIEVAL_PREVIEW_ACCEPTANCE_ID"
+    )
+    iq_work_retrieval_exception_id: Optional[str] = Field(default=None, alias="IQ_WORK_RETRIEVAL_EXCEPTION_ID")
+    iq_m365_retrieval_scope_url: Optional[str] = Field(default=None, alias="IQ_M365_RETRIEVAL_SCOPE_URL")
+    iq_m365_retrieval_consent_ref: Optional[str] = Field(default=None, alias="IQ_M365_RETRIEVAL_CONSENT_REF")
+    iq_m365_retrieval_approved_documents: Optional[str] = Field(
+        default=None, alias="IQ_M365_RETRIEVAL_APPROVED_DOCUMENTS"
+    )
+    iq_fabric_workspace_id: Optional[str] = Field(default=None, alias="IQ_FABRIC_WORKSPACE_ID")
+    iq_fabric_agent_id: Optional[str] = Field(default=None, alias="IQ_FABRIC_AGENT_ID")
+    iq_fabric_approved_workspace_id: Optional[str] = Field(default=None, alias="IQ_FABRIC_APPROVED_WORKSPACE_ID")
+    iq_fabric_approved_model_id: Optional[str] = Field(default=None, alias="IQ_FABRIC_APPROVED_MODEL_ID")
+    iq_fabric_tool_name: Optional[str] = Field(default=None, alias="IQ_FABRIC_TOOL_NAME")
+    iq_fabric_question_argument: Optional[str] = Field(default=None, alias="IQ_FABRIC_QUESTION_ARGUMENT")
     
     @property
     def FMP_API_KEY(self) -> Optional[str]:
@@ -81,11 +117,6 @@ class Settings(BaseSettings):
         return self.yahoo_finance_mcp_url
     
     @property
-    def AZURE_OPENAI_API_KEY(self) -> Optional[str]:
-        """Uppercase alias for azure_openai_api_key."""
-        return self.azure_openai_api_key
-
-    @property
     def AZURE_AI_PROJECT_ENDPOINT(self) -> Optional[str]:
         """Uppercase alias for azure_ai_project_endpoint."""
         return self.azure_ai_project_endpoint
@@ -95,11 +126,9 @@ class Settings(BaseSettings):
         """Uppercase alias for azure_ai_model_deployment_name."""
         return self.azure_ai_model_deployment_name
     
-    # Azure Storage
-    azure_storage_connection_string: Optional[str] = Field(
-        default=None,
-        alias="AZURE_STORAGE_CONNECTION_STRING"
-    )
+    # Azure Storage. KEYLESS: no connection string / account key is read (the former
+    # AZURE_STORAGE_CONNECTION_STRING setting had no reader and was removed in P02-T02). Any future blob
+    # access must use Microsoft Entra ID with an account URL.
     azure_storage_container: str = Field(
         default="financial-reports",
         alias="AZURE_STORAGE_CONTAINER"
@@ -107,22 +136,26 @@ class Settings(BaseSettings):
 
     # Chat / Web PubSub
     enable_chat_autorun: bool = Field(default=True, alias="ENABLE_CHAT_AUTORUN")
-    web_pubsub_connection_string: Optional[str] = Field(
-        default=None,
-        alias="WEB_PUBSUB_CONNECTION_STRING"
+    require_plan_approval: bool = Field(default=True, alias="REQUIRE_PLAN_APPROVAL")
+    web_pubsub_endpoint: Optional[str] = Field(
+        default=None, alias="WEB_PUBSUB_ENDPOINT",
+        validation_alias=AliasChoices("WEB_PUBSUB_ENDPOINT", "WEBPUBSUB_ENDPOINT"),
     )
     web_pubsub_hub: str = Field(default="finagent_chat", alias="WEB_PUBSUB_HUB")
     
     # Azure Cosmos DB
-    cosmosdb_endpoint: Optional[str] = Field(default=None, alias="COSMOSDB_ENDPOINT")
-    cosmosdb_key: Optional[str] = Field(default=None, alias="COSMOSDB_KEY")
+    cosmosdb_endpoint: Optional[str] = Field(
+        default=None, alias="COSMOSDB_ENDPOINT",
+        validation_alias=AliasChoices("COSMOSDB_ENDPOINT", "COSMOS_ENDPOINT"),
+    )
     cosmosdb_database: str = Field(default="finagent", alias="COSMOS_DB_DATABASE")
     cosmosdb_container: str = Field(default="dynamic", alias="COSMOS_DB_CONTAINER")
+    # P02-T02: new shared state container (writes). The legacy container above is read-only fallback.
+    accelerator_state_container: str = Field(default="accelerator_state", alias="ACCELERATOR_STATE_CONTAINER")
     
     # Azure Authentication (for managed identity/service principal)
     azure_tenant_id: Optional[str] = Field(default=None, alias="AZURE_TENANT_ID")
     azure_client_id: Optional[str] = Field(default=None, alias="AZURE_CLIENT_ID")
-    azure_client_secret: Optional[str] = Field(default=None, alias="AZURE_CLIENT_SECRET")
     
     # Uppercase aliases for compatibility
     @property
@@ -144,11 +177,6 @@ class Settings(BaseSettings):
     def ENABLE_CHAT_AUTORUN(self) -> bool:
         """Uppercase alias for enable_chat_autorun."""
         return self.enable_chat_autorun
-
-    @property
-    def WEB_PUBSUB_CONNECTION_STRING(self) -> Optional[str]:
-        """Uppercase alias for web_pubsub_connection_string."""
-        return self.web_pubsub_connection_string
 
     @property
     def WEB_PUBSUB_HUB(self) -> str:
@@ -266,11 +294,6 @@ class Settings(BaseSettings):
         return self.apim_gateway_url
     
     @property
-    def ENTRA_AGENT_ID_ENABLED(self) -> bool:
-        """Uppercase alias for entra_agent_id_enabled."""
-        return self.entra_agent_id_enabled
-    
-    @property
     def agent_log_format_normalized(self) -> str:
         """Normalized log format value for renderer selection."""
         value = (self.agent_log_format or "color").strip().lower()
@@ -278,21 +301,69 @@ class Settings(BaseSettings):
             return "color"
         return "color" if value in {"color", "console"} else "json"
     
+    def resolved_apim_audience_scope(self) -> str:
+        """Entra v2 scope for the APIM AI gateway (keyless bearer)."""
+        from accelerator_common.foundry.client_factory import resolve_apim_audience_scope
+
+        return resolve_apim_audience_scope(self.apim_audience_scope, self.apim_gateway_audience)
+
     def model_dump_safe(self) -> dict:
         """Dump settings without sensitive data."""
         data = self.model_dump()
         # Mask sensitive fields
         sensitive_fields = [
-            'azure_openai_api_key', 'fmp_api_key', 'sec_api_key',
-            'azure_storage_connection_string', 'cosmos_db_key',
-            'applicationinsights_connection_string', 'cosmosdb_key',
-            'apim_subscription_key', 'entra_agent_client_secret',
-            'm365_client_secret', 'm365_bot_password'
+            'fmp_api_key', 'sec_api_key', 'mcp_api_key',
+            'applicationinsights_connection_string',
+            'm365_client_secret', 'm365_bot_password', 'iq_principal_hmac_secret'
         ]
         for field in sensitive_fields:
             if field in data and data[field]:
                 data[field] = "***REDACTED***"
         return data
+
+
+def load_observability_settings() -> ObservabilitySettings:
+    """Read the app's .env file with process environment taking precedence."""
+    source = {
+        key.upper(): value
+        for key, value in dotenv_values(
+            Settings.model_config["env_file"], encoding=Settings.model_config["env_file_encoding"]
+        ).items()
+        if value is not None
+    }
+    source.update({key.upper(): value for key, value in os.environ.items()})
+    return ObservabilitySettings.from_env(source)
+
+
+def load_auth_environment() -> dict[str, str]:
+    """Resolve the public Entra validation settings using the same precedence as Settings."""
+    names = {"AZURE_TENANT_ID", "AZURE_AUTH_CLIENT_ID", "AUTH_AUDIENCES", "AUTH_ALLOWED_APP_IDS"}
+    source = {
+        key.upper(): value
+        for key, value in dotenv_values(
+            Settings.model_config["env_file"], encoding=Settings.model_config["env_file_encoding"]
+        ).items()
+        if key.upper() in names and value is not None
+    }
+    source.update({key.upper(): value for key, value in os.environ.items() if key.upper() in names})
+    return source
+
+
+def load_iq_flags_environment() -> dict[str, str]:
+    """Resolve only feature-flag settings, with process environment taking precedence."""
+    from accelerator_common.settings.feature_flags import FLAG_SPECS
+
+    names = {name for spec in FLAG_SPECS for name in (spec.name, *spec.aliases)}
+    names.update({"ACCEL_PROFILE", "OBS_ENVIRONMENT", "IQ_WEB_FALLBACK", "PREVIEW_ACCEPTANCE_ID"})
+    source = {
+        key.upper(): value
+        for key, value in dotenv_values(
+            Settings.model_config["env_file"], encoding=Settings.model_config["env_file_encoding"]
+        ).items()
+        if key.upper() in names and value is not None
+    }
+    source.update({key.upper(): value for key, value in os.environ.items() if key.upper() in names})
+    return source
 
 
 # Global settings instance

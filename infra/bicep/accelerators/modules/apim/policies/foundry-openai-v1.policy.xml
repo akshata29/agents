@@ -1,0 +1,193 @@
+<policies>
+    <inbound>
+        <base />
+        <!-- 1. Keyless Caller Entra JWT Validation with Mandatory Gateway.Invoke App Role (Entra v2.0 + v1.0) -->
+        <validate-jwt
+            header-name="Authorization"
+            failed-validation-httpcode="401"
+            failed-validation-error-message="Unauthorized: valid Entra JWT with Gateway.Invoke claim required."
+            require-expiration-time="true"
+            require-scheme="Bearer"
+            require-signed-tokens="true"
+            output-token-variable-name="caller-jwt">
+            <openid-config url="https://login.microsoftonline.com/{{entra-tenant-id}}/v2.0/.well-known/openid-configuration" />
+            <audiences>
+                <audience>{{apim-gateway-audience}}</audience>
+                <audience>{{apim-gateway-audience-guid}}</audience>
+            </audiences>
+            <issuers>
+                <issuer>https://login.microsoftonline.com/{{entra-tenant-id}}/v2.0</issuer>
+                <issuer>https://sts.windows.net/{{entra-tenant-id}}/</issuer>
+            </issuers>
+            <required-claims>
+                <claim name="roles" match="any">
+                    <value>Gateway.Invoke</value>
+                </claim>
+            </required-claims>
+        </validate-jwt>
+
+        <!-- Extract cryptographically validated JWT claims (v2.0 azp first, falling back to v1.0 appid; never trust client identity headers) -->
+        <set-variable name="jwtTid" value="@(((Jwt)context.Variables[&quot;caller-jwt&quot;]).Claims.GetValueOrDefault(&quot;tid&quot;, &quot;&quot;))" />
+        <set-variable name="jwtOid" value="@(((Jwt)context.Variables[&quot;caller-jwt&quot;]).Claims.GetValueOrDefault(&quot;oid&quot;, ((Jwt)context.Variables[&quot;caller-jwt&quot;]).Claims.GetValueOrDefault(&quot;sub&quot;, &quot;&quot;)))" />
+        <set-variable name="callerAppId" value="@{
+            var jwt = (Jwt)context.Variables[&quot;caller-jwt&quot;];
+            var appId = jwt.Claims.GetValueOrDefault(&quot;azp&quot;, &quot;&quot;);
+            if (string.IsNullOrEmpty(appId)) {
+                appId = jwt.Claims.GetValueOrDefault(&quot;appid&quot;, &quot;&quot;);
+            }
+            if (string.IsNullOrEmpty(appId)) {
+                return &quot;unknown&quot;;
+            }
+            return appId;
+        }" />
+
+        <!-- Seam S-02: Derive AcceleratorApp strictly from validated JWT azp/appid (never x-accelerator-app header) -->
+        <set-variable name="accelApp" value="@{
+            var appId = &quot;&quot;;
+            if (context.Variables.ContainsKey(&quot;caller-jwt&quot;) &amp;&amp; context.Variables[&quot;caller-jwt&quot;] != null) {
+                var jwt = (Jwt)context.Variables[&quot;caller-jwt&quot;];
+                appId = jwt.Claims.GetValueOrDefault(&quot;azp&quot;, &quot;&quot;);
+                if (string.IsNullOrEmpty(appId)) {
+                    appId = jwt.Claims.GetValueOrDefault(&quot;appid&quot;, &quot;&quot;);
+                }
+            }
+            if (string.IsNullOrEmpty(appId) &amp;&amp; context.Variables.ContainsKey(&quot;callerAppId&quot;) &amp;&amp; context.Variables[&quot;callerAppId&quot;] != null) {
+                appId = (string)context.Variables[&quot;callerAppId&quot;];
+            }
+            if (!string.IsNullOrEmpty(appId)) {
+                if (appId.Equals(&quot;{{finagent-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;finagent&quot;; }
+                if (appId.Equals(&quot;{{finagent-m365-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;m365&quot;; }
+                if (appId.Equals(&quot;{{deepresearch-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;deepresearch&quot;; }
+                if (appId.Equals(&quot;{{advisor-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;advisor&quot;; }
+                if (appId.Equals(&quot;{{eval-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;eval&quot;; }
+                if (appId.Equals(&quot;{{hosted-agents-client-id}}&quot;, StringComparison.OrdinalIgnoreCase)) { return &quot;hosted&quot;; }
+            }
+            return &quot;unknown&quot;;
+        }" />
+
+        <!-- Seam S-02: Strictly allowlist x-model-role to planner|specialist|synthesizer|fast|router|unknown -->
+        <set-variable name="modelRole" value="@{
+            var rawRole = context.Request.Headers.GetValueOrDefault(&quot;x-model-role&quot;, &quot;&quot;).Trim().ToLowerInvariant();
+            switch (rawRole) {
+                case &quot;planner&quot;:
+                case &quot;specialist&quot;:
+                case &quot;synthesizer&quot;:
+                case &quot;fast&quot;:
+                case &quot;router&quot;:
+                    return rawRole;
+                default:
+                    return &quot;unknown&quot;;
+            }
+        }" />
+
+        <!-- Strip untrusted client headers to prevent metric spoofing or cache poisoning -->
+        <set-header name="x-accelerator-app" exists-action="delete" />
+        <set-header name="x-acl-partition-hash" exists-action="delete" />
+
+        <!-- Seam S-25: Enforce stateless store=false on /responses across cross-region stateless pool -->
+        <choose>
+            <when condition="@(context.Request.Method.Equals(&quot;POST&quot;, StringComparison.OrdinalIgnoreCase) &amp;&amp; context.Request.Url.Path.EndsWith(&quot;/responses&quot;, StringComparison.OrdinalIgnoreCase))">
+                <set-body><![CDATA[@{
+                    var payload = context.Request.Body.As<JObject>(preserveContent: true);
+                    if (payload != null) {
+                        payload["store"] = false;
+                        return payload.ToString(Newtonsoft.Json.Formatting.None);
+                    }
+                    return context.Request.Body.As<string>(preserveContent: true);
+                }]]></set-body>
+            </when>
+        </choose>
+
+        <!-- 2. Inbound Prompt Shield & 4-Category Harm Filtering (H-09: uami-apim Managed Identity for Content Safety) -->
+        <authentication-managed-identity
+            resource="https://cognitiveservices.azure.com/"
+            client-id="{{uami-apim-client-id}}"
+            output-token-variable-name="content-safety-msi-token"
+            ignore-error="false" />
+        <llm-content-safety backend-id="content-safety-backend" shield-prompt="true">
+            <categories output-type="EightSeverityLevels">
+                <category name="Hate" threshold="4" />
+                <category name="SelfHarm" threshold="4" />
+                <category name="Sexual" threshold="4" />
+                <category name="Violence" threshold="4" />
+            </categories>
+        </llm-content-safety>
+
+        <!-- M-02: Enforce per-app rate limit on 100% of requests (including protected/OBO turns, outside semantic-cache block) -->
+        <rate-limit-by-key calls="120" renewal-period="60" counter-key="@((string)context.Variables[&quot;callerAppId&quot;])" />
+
+        <!-- Seam S-13: Default semantic cache OFF on protected/OBO turns; partition vary-by solely by validated JWT tid+oid -->
+        <set-variable name="hasOboOrQueryAcl" value="@(context.Request.Headers.ContainsKey(&quot;x-ms-query-source-authorization&quot;) || context.Request.Headers.ContainsKey(&quot;x-obo-user-assertion&quot;))" />
+        <set-variable name="isPublicStatelessOptIn" value="@(context.Request.Headers.GetValueOrDefault(&quot;x-semantic-cache-opt-in&quot;, &quot;false&quot;).Equals(&quot;true&quot;, StringComparison.OrdinalIgnoreCase) &amp;&amp; context.Request.Headers.GetValueOrDefault(&quot;x-corpus-scope&quot;, &quot;protected&quot;).Equals(&quot;public&quot;, StringComparison.OrdinalIgnoreCase) &amp;&amp; !context.Request.Headers.GetValueOrDefault(&quot;x-bypass-semantic-cache&quot;, &quot;false&quot;).Equals(&quot;true&quot;, StringComparison.OrdinalIgnoreCase))" />
+        <set-variable name="allowSemanticCache" value="@(&quot;{{semantic-cache-enabled}}&quot;.Equals(&quot;true&quot;, StringComparison.OrdinalIgnoreCase) &amp;&amp; !(bool)context.Variables[&quot;hasOboOrQueryAcl&quot;] &amp;&amp; (bool)context.Variables[&quot;isPublicStatelessOptIn&quot;] &amp;&amp; !string.IsNullOrEmpty((string)context.Variables[&quot;jwtTid&quot;]) &amp;&amp; !string.IsNullOrEmpty((string)context.Variables[&quot;jwtOid&quot;]))" />
+
+        <choose>
+            <when condition="@((bool)context.Variables[&quot;allowSemanticCache&quot;])">
+                <llm-semantic-cache-lookup
+                    score-threshold="0.05"
+                    embeddings-backend-id="embeddings-backend"
+                    embeddings-backend-auth="system-assigned"
+                    ignore-system-messages="true"
+                    max-message-count="10">
+                    <vary-by>@((string)context.Variables["jwtTid"] + ":" + (string)context.Variables["jwtOid"])</vary-by>
+                </llm-semantic-cache-lookup>
+            </when>
+        </choose>
+
+        <!-- 3. Token Rate Limit & Daily Quota -->
+        <llm-token-limit
+            counter-key="@((string)context.Variables[&quot;accelApp&quot;] + &quot;:&quot; + (string)context.Variables[&quot;callerAppId&quot;])"
+            tokens-per-minute="250000"
+            token-quota="25000000"
+            token-quota-period="Daily"
+            estimate-prompt-tokens="true" />
+
+        <!-- 4. Bounded 5-Dimension Token Telemetry (<= 1,000 series cap) -->
+        <llm-emit-token-metric namespace="AcceleratorLLM">
+            <dimension name="API ID" />
+            <dimension name="Backend ID" />
+            <dimension name="AcceleratorApp" value="@((string)context.Variables[&quot;accelApp&quot;])" />
+            <dimension name="CallerAppId" value="@((string)context.Variables[&quot;callerAppId&quot;])" />
+            <dimension name="ModelRole" value="@((string)context.Variables[&quot;modelRole&quot;])" />
+        </llm-emit-token-metric>
+
+        <!-- 5. Keyless Outbound Managed Identity Auth to Microsoft Foundry OpenAI (.openai.azure.com requires https://cognitiveservices.azure.com/) -->
+        <authentication-managed-identity
+            resource="https://cognitiveservices.azure.com/"
+            client-id="{{uami-apim-client-id}}"
+            output-token-variable-name="foundry-msi-token"
+            ignore-error="false" />
+        <set-header name="Authorization" exists-action="override">
+            <value>@("Bearer " + (string)context.Variables["foundry-msi-token"])</value>
+        </set-header>
+        <set-backend-service backend-id="foundry-inference-pool" />
+    </inbound>
+    <backend>
+        <!-- Seam S-25: Stateless pool failover on 429/5xx with SSE buffer-response="false" -->
+        <retry condition="@(context.Response.StatusCode == 429 || context.Response.StatusCode &gt;= 500)" count="2" interval="1" first-fast-retry="true">
+            <forward-request timeout="240" buffer-response="false" />
+        </retry>
+    </backend>
+    <outbound>
+        <base />
+        <llm-content-safety backend-id="content-safety-backend" window-size="1000" window-overlap-size="100">
+            <categories output-type="EightSeverityLevels">
+                <category name="Hate" threshold="4" />
+                <category name="SelfHarm" threshold="4" />
+                <category name="Sexual" threshold="4" />
+                <category name="Violence" threshold="4" />
+            </categories>
+        </llm-content-safety>
+        <choose>
+            <when condition="@((bool)context.Variables[&quot;allowSemanticCache&quot;])">
+                <llm-semantic-cache-store duration="300" />
+            </when>
+        </choose>
+        <set-header name="x-foundry-routing-mode" exists-action="override">
+            <value>stateless-pool</value>
+        </set-header>
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>

@@ -1,0 +1,42 @@
+# Seed pins used to produce backend/constraints-legacy.txt (P00-T03). Provenance only: install with
+# `pip install -r requirements.txt -c backend/constraints-legacy.txt`, NOT with this file.
+#
+# To regenerate a constraints file: create a fresh .venv-legacy, then
+#   pip install -r <app>/backend/requirements.txt -c scripts/legacy_seed_pins.txt
+#   pip freeze > <app>/backend/constraints-legacy.txt      (or --dry-run --report for apps not installed)
+#
+# Why each pin exists (all verified by resolver runs on 2026-12-16):
+#  * agent-framework-core / -azure-ai b251120: the documented pre-GA lower bound. The `agent-framework`
+#    meta package is unresolvable (depends on agent-framework-core[all] -> agent-framework-aisearch, which no
+#    longer exists on the index).
+#  * azure-ai-projects 2.0.0b2 / azure-ai-agents 1.2.0b5: what agent-framework-azure-ai b251120 targets.
+#  * openai 1.109.1: last 1.x (<2); azure-ai-projects 2.12 would require openai>=3.
+#  * azure-ai-evaluation 1.13.7 (pins pyrit 0.8.1 which needs pypdf>=5.1.0 - requirements.txt relaxed pypdf).
+#  * microsoft-agents-* 0.6.0: stable line current in Nov 2025 (m365 host code targets the 0.x API).
+#  * mcp 1.22.0: mcp 2.x removes mcp.shared.exceptions.McpError, which agent_framework b251120 imports.
+#  * OpenTelemetry 1.38.0 / 0.59b0 and azure-monitor-opentelemetry-exporter 1.0.0b45: a newer exporter needs a
+#    newer opentelemetry-sdk than the legacy code was written against (LogData import error otherwise).
+#  * aiohttp 3.13.2: the corporate feed returns 404 for the metadata of 3.13.0 the resolver backtracks to.
+agent-framework-core==1.0.0b251120
+agent-framework-azure-ai==1.0.0b251120
+azure-ai-projects==2.0.0b2
+azure-ai-agents==1.2.0b5
+openai==1.109.1
+azure-ai-evaluation==1.13.7
+microsoft-agents-hosting-aiohttp==0.6.0
+microsoft-agents-hosting-core==0.6.0
+aiohttp==3.13.2
+mcp==1.22.0
+opentelemetry-api==1.38.0
+opentelemetry-sdk==1.38.0
+opentelemetry-proto==1.38.0
+opentelemetry-exporter-otlp-proto-common==1.38.0
+opentelemetry-exporter-otlp-proto-grpc==1.38.0
+opentelemetry-exporter-otlp-proto-http==1.38.0
+opentelemetry-semantic-conventions==0.59b0
+opentelemetry-instrumentation==0.59b0
+opentelemetry-instrumentation-asgi==0.59b0
+opentelemetry-instrumentation-fastapi==0.59b0
+opentelemetry-instrumentation-httpx==0.59b0
+opentelemetry-util-http==0.59b0
+azure-monitor-opentelemetry-exporter==1.0.0b45

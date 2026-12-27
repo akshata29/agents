@@ -1,41 +1,29 @@
-# Deep Research Backend Requirements
+# Deep Research backend - GA Microsoft Agent Framework on the shared accelerator_common foundation.
+#
+# Install from THIS directory (deep_research_app/backend) so the relative path below resolves:
+#     pip install -r requirements.txt -c ../../constraints-maf128.txt
+# accelerator_common pins agent-framework-core / -foundry / -orchestrations / -openai, azure-ai-projects,
+# openai, azure-identity, azure-cosmos, azure-monitor-opentelemetry, httpx, structlog, pydantic and the
+# OTel instrumentation centrally. The bare `agent-framework` meta-package (agent-framework-core[all]) is
+# intentionally NOT used. Rollback evidence for the retired pre-GA surface stays in constraints-legacy.txt;
+# it is frozen history and must never be combined with this file.
+../../accelerator_common
 
-# Microsoft Agent Framework (using beta version as stable not yet released)
-agent-framework
+# Web API
+fastapi>=0.115.0,<1
+uvicorn[standard]>=0.32.0,<1
+python-multipart>=0.0.12,<1
+python-dotenv>=1.0.1,<2
+aiohttp>=3.10.0,<4  # async transport used by azure-storage-blob.aio and azure-identity.aio
+httpx>=0.27.0,<1  # direct use: the Tavily web-fallback client (accelerator_common pins the exact version centrally)
 
-# API Framework
-fastapi>=0.104.1
-uvicorn[standard]>=0.24.0
-websockets>=12.0
-python-multipart>=0.0.6
+# Document ingestion: keyless Blob Storage + Document Intelligence (PDF); DOCX via python-docx
+azure-storage-blob>=12.19.0,<13
+azure-ai-documentintelligence>=1.0.0,<2
+python-docx>=1.1.0,<2
 
-# Core dependencies
-pydantic>=2.5.0
-pydantic-settings>=2.1.0
-structlog>=23.2.0
-python-dotenv>=1.0.0
+# Export
+reportlab>=4.0.0,<5
+markdown>=3.5.0,<4
 
-# Azure dependencies (required by framework)
-azure-identity>=1.15.0
-azure-cosmos>=4.5.1
-azure-mgmt-cognitiveservices>=13.5.0  # For Azure OpenAI deployment management
-
-# Document processing dependencies
-azure-ai-documentintelligence  # Document Intelligence SDK for PDF/DOCX
-azure-storage-blob  # Blob storage for file uploads
-python-docx>=1.1.0  # DOCX file processing
-aiohttp>=3.9.0  # Async HTTP client for file downloads
-
-# YAML support (required by framework for workflow definitions)
-pyyaml>=6.0.1
-
-# AI/ML dependencies
-openai>=1.12.0
-tavily-python>=0.3.0
-
-# Export functionality
-reportlab>=4.0.0
-markdown>=3.5.0
-
-# Additional utilities
-aiofiles>=23.2.1
+# Tests (optional):  pip install "pytest>=8.3,<10" "pytest-asyncio>=0.24"

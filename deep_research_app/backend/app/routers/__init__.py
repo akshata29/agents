@@ -1,7 +1,5 @@
-"""
-Routers Package
-"""
+"""Routers package for the Deep Research application."""
 
-from . import sessions
+from . import files, sessions
 
-__all__ = ["sessions"]
+__all__ = ["files", "sessions"]

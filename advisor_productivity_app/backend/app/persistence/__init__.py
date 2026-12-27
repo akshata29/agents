@@ -1,5 +1,5 @@
-"""Persistence layer for advisor productivity application."""
+"""Persistence layer for the advisor productivity application (shared keyless Cosmos store)."""
 
-from .cosmos_memory import CosmosMemoryStore
+from .advisor_repository import AdvisorSessionRepository, SessionOwnershipError, UnredactedContentError
 
-__all__ = ["CosmosMemoryStore"]
+__all__ = ["AdvisorSessionRepository", "SessionOwnershipError", "UnredactedContentError"]

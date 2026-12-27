@@ -1,256 +1,169 @@
-"""
-Example: Using MAF Workflows for Research
+"""Example HTTP client for the Deep Research API (GA Microsoft Agent Framework backend).
 
-This example demonstrates how to use the new MAF workflow execution mode
-for deep research tasks. It shows the three different execution modes and
-when to use each one.
+Starts one research run, polls its status and prints a short summary. Two execution paths exist:
+
+* ``workflow`` / ``maf-workflow``: the GA workflow graph (planner, three parallel researchers, synthesizer,
+  reviewer, summarizer). ``workflow`` is the historical default name; both values run the same graph.
+* ``code``: the programmatic pipeline (sequential planning, concurrent per-aspect research, sequential writing).
+
+Authentication: the API validates an Entra bearer token. Provide one in the ``DEEP_RESEARCH_ACCESS_TOKEN``
+environment variable (never on the command line and never in a file). A local backend started with
+``ENVIRONMENT=development``, ``ALLOW_DEV_SAMPLE_USER=true`` and ``OBS_ENVIRONMENT=local`` accepts token-less
+requests as a fixed sample user.
+
+Evidence: a run needs either uploaded documents (pass their ids with ``--document-id``; upload them through
+``POST /api/files/upload``) or a configured web fallback (``TAVILY_API_KEY``, ``IQ_WEB_FALLBACK=tavily`` and
+``ALLOW_EXTERNAL_DATA_BOUNDARY=true``). With neither, the run is accepted and then fails at once with an explicit
+reason (no model call is made); the status call reports it.
+
+Usage::
+
+    python examples/maf_workflow_example.py --topic "Storage tiering trade-offs" --mode maf-workflow \
+        --document-id <file-id>
 """
 
+from __future__ import annotations
+
+import argparse
 import asyncio
+import os
+import sys
+from typing import Any, Dict, List, Optional
+
 import httpx
-import json
-from datetime import datetime
+
+TERMINAL_STATUSES = {"success", "completed", "failed", "cancelled"}
+EXECUTION_MODES = ("workflow", "maf-workflow", "code")
+DEPTHS = ("quick", "standard", "comprehensive", "exhaustive")
+TOKEN_ENV_VAR = "DEEP_RESEARCH_ACCESS_TOKEN"
 
 
-async def execute_maf_workflow_research():
-    """
-    Execute research using MAF graph-based workflow.
-    
-    Best for:
-    - Visual workflow design needs
-    - Type-safe message passing
-    - Fan-out/fan-in patterns
-    - Workflow visualization requirements
-    """
-    print("\n" + "="*60)
-    print("MAF WORKFLOW EXECUTION (Graph-based)")
-    print("="*60)
-    
-    async with httpx.AsyncClient() as client:
-        # Start research with MAF workflow mode
-        print("\n1. Starting MAF workflow research...")
-        response = await client.post(
-            "http://localhost:8000/api/research/start",
-            json={
-                "topic": "quantum computing applications in drug discovery",
-                "execution_mode": "maf-workflow",  # <-- MAF workflow mode
-                "max_sources": 5
-            },
-            timeout=300.0
-        )
-        
-        result = response.json()
-        execution_id = result["execution_id"]
-        
-        print(f"   Execution ID: {execution_id}")
-        print(f"   Status: {result['status']}")
-        print(f"   Pattern: {result['orchestration_pattern']}")
-        
-        # Poll status
-        print("\n2. Monitoring workflow progress...")
-        
-        completed = False
-        while not completed:
-            await asyncio.sleep(5)
-            
-            status_response = await client.get(
-                f"http://localhost:8000/api/research/status/{execution_id}"
-            )
-            
-            status = status_response.json()
-            
-            print(f"\n   Status: {status['status']}")
-            print(f"   Progress: {status.get('progress', 0):.0f}%")
-            
-            if status.get('current_task'):
-                print(f"   Current: {status['current_task']}")
-            
-            if status.get('completed_tasks'):
-                print(f"   Completed: {len(status['completed_tasks'])} tasks")
-            
-            if status['status'] in ['success', 'completed', 'failed']:
-                completed = True
-        
-        # Display results
-        print("\n3. Results:")
-        
-        if status['status'] in ['success', 'completed']:
-            result_data = status.get('result', {})
-            
-            print("\n   Executive Summary:")
-            print("   " + "-"*56)
-            summary = result_data.get('executive_summary', 'N/A')
-            for line in summary.split('\n')[:5]:  # First 5 lines
-                print(f"   {line}")
-            print("   ...")
-            
-            print(f"\n   Workflow Events: {len(result_data.get('events', []))}")
-            print(f"   Quality Score: {result_data.get('metadata', {}).get('quality_score', 'N/A')}")
-            
-            # Show event timeline
-            events = result_data.get('events', [])
-            if events:
-                print("\n   Event Timeline:")
-                for event in events[-5:]:  # Last 5 events
-                    print(f"     - {event.get('type')}: {event.get('executor_id', 'system')}")
-        else:
-            print(f"\n   Error: {status.get('error', 'Unknown error')}")
-        
-        print("\n" + "="*60)
+def build_headers() -> Dict[str, str]:
+    """Bearer header from the environment, or no auth header for a local development backend."""
+    token = os.environ.get(TOKEN_ENV_VAR, "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
-async def execute_yaml_workflow_research():
-    """
-    Execute research using declarative YAML workflow.
-    
-    Best for:
-    - Simple, declarative workflows
-    - Easy modification without code changes
-    - Configuration-driven execution
-    """
-    print("\n" + "="*60)
-    print("YAML WORKFLOW EXECUTION (Declarative)")
-    print("="*60)
-    
-    async with httpx.AsyncClient() as client:
-        print("\n1. Starting YAML workflow research...")
-        response = await client.post(
-            "http://localhost:8000/api/research/start",
-            json={
-                "topic": "quantum computing applications in drug discovery",
-                "execution_mode": "workflow",  # <-- YAML workflow mode (default)
-                "max_sources": 5,
-                "depth": "comprehensive"
-            },
-            timeout=300.0
-        )
-        
-        result = response.json()
-        print(f"   Execution ID: {result['execution_id']}")
-        print(f"   Pattern: {result['orchestration_pattern']}")
-        print(f"   Mode: Declarative YAML-based")
-
-
-async def execute_code_based_research():
-    """
-    Execute research using programmatic code-based approach.
-    
-    Best for:
-    - Complex logic requiring programmatic control
-    - Dynamic decision-making
-    - Custom orchestration patterns
-    """
-    print("\n" + "="*60)
-    print("CODE-BASED EXECUTION (Programmatic)")
-    print("="*60)
-    
-    async with httpx.AsyncClient() as client:
-        print("\n1. Starting code-based research...")
-        response = await client.post(
-            "http://localhost:8000/api/research/start",
-            json={
-                "topic": "quantum computing applications in drug discovery",
-                "execution_mode": "code",  # <-- Code-based mode
-                "max_sources": 5
-            },
-            timeout=300.0
-        )
-        
-        result = response.json()
-        print(f"   Execution ID: {result['execution_id']}")
-        print(f"   Pattern: {result['orchestration_pattern']}")
-        print(f"   Mode: Programmatic with Framework Patterns")
-
-
-async def compare_execution_modes():
-    """Compare all three execution modes side by side."""
-    print("\n" + "="*60)
-    print("EXECUTION MODE COMPARISON")
-    print("="*60)
-    
-    comparison = {
-        "YAML Workflow": {
-            "execution_mode": "workflow",
-            "description": "Declarative YAML-based",
-            "best_for": [
-                "Simple workflows",
-                "Easy modification",
-                "Configuration-driven"
-            ],
-            "pattern": "Task-based with dependencies",
-            "complexity": "Low",
-            "flexibility": "Medium"
+async def start_research(
+    client: httpx.AsyncClient,
+    base_url: str,
+    *,
+    topic: str,
+    mode: str,
+    depth: str,
+    document_ids: List[str],
+    max_sources: int,
+) -> Dict[str, Any]:
+    response = await client.post(
+        f"{base_url}/api/research/start",
+        json={
+            "topic": topic,
+            "execution_mode": mode,
+            "depth": depth,
+            "max_sources": max_sources,
+            "include_citations": True,
+            "document_ids": document_ids,
         },
-        "Code-Based": {
-            "execution_mode": "code",
-            "description": "Programmatic patterns",
-            "best_for": [
-                "Complex logic",
-                "Dynamic decisions",
-                "Custom orchestration"
-            ],
-            "pattern": "Sequential + Concurrent patterns",
-            "complexity": "Medium",
-            "flexibility": "High"
-        },
-        "MAF Workflow": {
-            "execution_mode": "maf-workflow",
-            "description": "Graph-based with executors",
-            "best_for": [
-                "Visual design",
-                "Type-safe messages",
-                "Fan-out/fan-in patterns"
-            ],
-            "pattern": "Graph with nodes and edges",
-            "complexity": "High",
-            "flexibility": "High"
-        }
-    }
-    
-    print("\n")
-    for mode_name, details in comparison.items():
-        print(f"{mode_name}:")
-        print(f"  Mode: {details['execution_mode']}")
-        print(f"  Description: {details['description']}")
-        print(f"  Pattern: {details['pattern']}")
-        print(f"  Complexity: {details['complexity']}")
-        print(f"  Flexibility: {details['flexibility']}")
-        print(f"  Best for:")
-        for item in details['best_for']:
-            print(f"    - {item}")
-        print()
+        headers=build_headers(),
+    )
+    response.raise_for_status()
+    return response.json()
 
 
-async def main():
-    """Main execution function."""
-    print("\n" + "="*60)
-    print("MAF WORKFLOWS EXAMPLE - Deep Research App")
-    print("="*60)
-    print("\nThis example demonstrates three execution modes:")
-    print("1. YAML Workflow (declarative)")
-    print("2. Code-Based (programmatic)")
-    print("3. MAF Workflow (graph-based) ← NEW!")
-    print("\nMake sure the backend is running: python -m deep_research_app.backend.app.main")
-    
-    # Show comparison first
-    await compare_execution_modes()
-    
-    # Wait for user
-    input("\nPress Enter to execute MAF workflow example (or Ctrl+C to exit)...")
-    
-    # Execute MAF workflow
-    try:
-        await execute_maf_workflow_research()
-    except httpx.ConnectError:
-        print("\n❌ ERROR: Could not connect to backend.")
-        print("   Please start the backend first:")
-        print("   python -m deep_research_app.backend.app.main")
+async def wait_for_completion(
+    client: httpx.AsyncClient,
+    base_url: str,
+    execution_id: str,
+    *,
+    poll_seconds: float,
+    max_wait_seconds: float,
+) -> Dict[str, Any]:
+    """Poll the status endpoint until the run reaches a terminal status or the wait budget is spent."""
+    waited = 0.0
+    while True:
+        response = await client.get(f"{base_url}/api/research/status/{execution_id}", headers=build_headers())
+        response.raise_for_status()
+        status = response.json()
+        print(
+            f"  status={status['status']} progress={float(status.get('progress') or 0):.0f}% "
+            f"current={status.get('current_task') or '-'}"
+        )
+        if status["status"] in TERMINAL_STATUSES:
+            return status
+        if waited >= max_wait_seconds:
+            raise TimeoutError(f"Run {execution_id} did not finish within {max_wait_seconds:.0f}s")
+        await asyncio.sleep(poll_seconds)
+        waited += poll_seconds
+
+
+def print_summary(status: Dict[str, Any]) -> None:
+    if status["status"] not in {"success", "completed"}:
+        print(f"\nRun did not complete: {status.get('error') or 'no reason reported'}")
         return
-    except Exception as e:
-        print(f"\n❌ ERROR: {e}")
-        import traceback
-        traceback.print_exc()
+    result = status.get("result") or {}
+    summary = (result.get("executive_summary") or "").strip()
+    report = (result.get("final_report") or "").strip()
+    print("\nExecutive summary (first lines):")
+    for line in summary.splitlines()[:8]:
+        print(f"  {line}")
+    print(f"\nReport length: {len(report)} characters")
+    print(f"Sources recorded: {len(result.get('sources') or [])}")
+
+
+async def run(args: argparse.Namespace) -> int:
+    base_url = args.base_url.rstrip("/")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+        try:
+            print(f"Starting {args.mode} research (depth={args.depth})")
+            started = await start_research(
+                client,
+                base_url,
+                topic=args.topic,
+                mode=args.mode,
+                depth=args.depth,
+                document_ids=args.document_id,
+                max_sources=args.max_sources,
+            )
+            print(f"  execution_id={started['execution_id']} pattern={started['orchestration_pattern']}")
+            status = await wait_for_completion(
+                client,
+                base_url,
+                started["execution_id"],
+                poll_seconds=args.poll_seconds,
+                max_wait_seconds=args.max_wait_seconds,
+            )
+        except httpx.ConnectError:
+            print(f"Could not reach the backend at {base_url}. Start it first (see backend/README.md).")
+            return 2
+        except httpx.HTTPStatusError as exc:
+            # Only the status code and the API's own error detail are shown; request headers are never printed.
+            detail: Optional[str] = None
+            try:
+                detail = str(exc.response.json().get("detail"))
+            except Exception:
+                detail = None
+            hint = f" (set {TOKEN_ENV_VAR} to an Entra access token)" if exc.response.status_code == 401 else ""
+            print(f"Request failed: HTTP {exc.response.status_code} {detail or ''}{hint}")
+            return 1
+        except TimeoutError as exc:
+            print(str(exc))
+            return 1
+    print_summary(status)
+    return 0 if status["status"] in {"success", "completed"} else 1
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Start a Deep Research run and wait for the cited report.")
+    parser.add_argument("--base-url", default="http://localhost:8000")
+    parser.add_argument("--topic", required=True)
+    parser.add_argument("--mode", choices=EXECUTION_MODES, default="maf-workflow")
+    parser.add_argument("--depth", choices=DEPTHS, default="standard")
+    parser.add_argument("--document-id", action="append", default=[], help="Uploaded document id (repeatable)")
+    parser.add_argument("--max-sources", type=int, default=10)
+    parser.add_argument("--poll-seconds", type=float, default=5.0)
+    parser.add_argument("--max-wait-seconds", type=float, default=900.0)
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(run(parse_args())))

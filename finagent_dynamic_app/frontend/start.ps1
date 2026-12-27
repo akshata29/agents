@@ -1,27 +1,11 @@
-#!/usr/bin/env pwsh
-<#
-.SYNOPSIS
-    Start the finagent_dynamic_app frontend
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
 
-.DESCRIPTION
-    Starts the Vite dev server for the React frontend
-#>
-
-Write-Host "Starting Financial Research Frontend - Dynamic Planning" -ForegroundColor Green
-Write-Host "=============================================" -ForegroundColor Green
-Write-Host ""
-
-# Check if node_modules exists
-if (!(Test-Path "node_modules")) {
-    Write-Host "Dependencies not installed. Running npm install..." -ForegroundColor Yellow
-    npm install
+if (-not (Test-Path -LiteralPath 'node_modules')) {
+    throw 'Frontend dependencies are missing. Run npm install in this directory first.'
 }
 
-Write-Host ""
-Write-Host "Starting dev server on http://localhost:5173" -ForegroundColor Green
-Write-Host "Make sure backend is running on http://localhost:8000" -ForegroundColor Cyan
-Write-Host ""
-Write-Host "Press Ctrl+C to stop the server" -ForegroundColor Yellow
-Write-Host ""
-
-npm run dev
+Write-Host 'Starting FinAgent frontend; a private local browser session will open.'
+Write-Host 'Local requests use your existing Azure CLI delegated sign-in.'
+& npm.cmd run dev:local
+exit $LASTEXITCODE

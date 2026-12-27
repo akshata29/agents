@@ -4,8 +4,11 @@ File models for document upload and management in Deep Research Application.
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .persistence_models import as_utc, utc_now
 
 
 class FileType(str, Enum):
@@ -24,8 +27,33 @@ class ProcessingStatus(str, Enum):
 
 
 class FileMetadata(BaseModel):
-    """Metadata for uploaded research documents."""
+    """Metadata for uploaded research documents.
+
+    Stored as a ``data_type="document"`` document in the Deep Research state container (partition key
+    ``session_id``). The original upload and the extracted markdown live in Blob Storage; ``file_path`` is the
+    (credential-free) blob URL of the original and ``markdown_path`` is the blob name of the extracted markdown.
+    """
+
+    model_config = ConfigDict(
+        extra="ignore",
+        json_schema_extra={
+            "example": {
+                "id": "doc-123",
+                "session_id": "session-456",
+                "user_id": "user-789",
+                "filename": "research_paper.pdf",
+                "file_type": "pdf",
+                "file_size": 1024000,
+                "mime_type": "application/pdf",
+                "file_path": "https://storage.blob.core.windows.net/docs/session-456/doc-123.pdf",
+                "processing_status": "completed",
+                "markdown_path": "session-456/doc-123.md",
+            }
+        },
+    )
+
     id: str = Field(..., description="Unique file identifier")
+    data_type: str = Field(default="document", description="Cosmos document discriminator")
     session_id: str = Field(..., description="Session that uploaded the file")
     user_id: str = Field(default="", description="User who uploaded the file")
     filename: str = Field(..., description="Original filename")
@@ -39,10 +67,10 @@ class FileMetadata(BaseModel):
     )
     markdown_path: Optional[str] = Field(
         default=None,
-        description="Path to extracted markdown content"
+        description="Blob name of the extracted markdown content"
     )
     upload_timestamp: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=utc_now,
         description="When the file was uploaded"
     )
     processed_timestamp: Optional[datetime] = Field(
@@ -51,28 +79,22 @@ class FileMetadata(BaseModel):
     )
     error_message: Optional[str] = Field(
         default=None,
-        description="Error message if processing failed"
+        description="Sanitised error message if processing failed (never raw provider text)"
     )
     metadata: Dict[str, Any] = Field(
         default_factory=dict,
         description="Additional file metadata (page count, word count, etc.)"
     )
 
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "id": "doc-123",
-                "session_id": "session-456",
-                "user_id": "user-789",
-                "filename": "research_paper.pdf",
-                "file_type": "pdf",
-                "file_size": 1024000,
-                "mime_type": "application/pdf",
-                "file_path": "https://storage.blob.core.windows.net/docs/research_paper.pdf",
-                "processing_status": "completed",
-                "markdown_path": "session-456/doc-123.md"
-            }
-        }
+    @field_validator("upload_timestamp")
+    @classmethod
+    def _upload_utc(cls, value: datetime) -> datetime:
+        return as_utc(value)
+
+    @field_validator("processed_timestamp")
+    @classmethod
+    def _processed_utc(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return as_utc(value)
 
 
 class FileUploadResponse(BaseModel):

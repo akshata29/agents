@@ -1,607 +1,486 @@
-"""
-Investment Recommendation Engine Agent
+"""Investment recommendation agent (GA Microsoft Agent Framework, P02-T04).
 
-Generates context-aware investment recommendations based on conversation analysis,
-sentiment insights, risk tolerance, and compliance considerations.
-MAF-compatible agent implementation.
+Responsible-AI design (COND-RAI-02 / COND-RAI-06)
+--------------------------------------------------
+* **Selection is bound solely to the advisor-confirmed structured profile** (:mod:`app.models.profile_models`). Sentiment,
+  "investment readiness", emotions and tone are never an input to product selection: this module has no parameter that
+  accepts them, and the product-selection model call receives *only* the confirmed attribute values (never any transcript
+  text), so there is nothing in that prompt from which a readiness/sentiment-driven choice could be made.
+* **Abstain, do not invent.** When the profile is missing, unconfirmed or incomplete the agent returns a deterministic
+  ``status: "abstained"`` result that names the missing facts. It does not call a model, guess a default risk tolerance
+  or apply any product-suitability table (the previous category -> ``suitable_for`` risk lists were unreviewed rules and
+  are removed).
+* **Traceability.** Every product item must name the confirmed attributes it relies on (``profile_attributes_used``); an
+  item that does not is dropped and counted, never shown.
+* **Draft only.** Output is always ``released_to_client: false`` and, when approval is required (always in production),
+  ``release_status: "draft_pending_approval"``. There is deliberately no release path here: durable approval and audit
+  are a later unit (P03), so this is fail-closed and makes no durable-release claim.
+
+Conversation text is used only by a *second*, separate call that produces advisor-facing education topics, next actions
+and discussion guidance; it receives redacted text only (:class:`~app.privacy.redacted.RedactedSegment`), never the
+profile or any sentiment signal, and its output cannot become a product item.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
-from typing import Dict, Any, List, Optional, AsyncIterable
-from datetime import datetime
-from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
 import structlog
+from accelerator_common.foundry import ModelRole
 
-# Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentRunResponseUpdate, AgentThread
-
-from openai import AsyncAzureOpenAI
-
-from ..models.task_models import (
-    InvestmentRecommendation,
-    RecommendationType
+from ..llm import JSON_OBJECT_FORMAT, AdvisorConfigError, AdvisorLLM
+from ..models.profile_models import REQUIRED_PROFILE_FIELDS, ConfirmedClientProfile
+from ..privacy.redacted import (
+    RedactedSegment,
+    RedactedText,
+    join_segments,
+    require_redacted,
+    require_redacted_segments,
 )
+from .common import REDACTION_NOTICE, as_dict, as_list, clamp, enum_or, fit_segments, short_str, utc_now_iso, wrap_transcript
 
 logger = structlog.get_logger(__name__)
 
+#: Generic product *categories* the draft may discuss. These are labels, not eligibility rules.
+PRODUCT_TYPES: Tuple[str, ...] = (
+    "stock",
+    "bond",
+    "index_fund",
+    "etf",
+    "mutual_fund",
+    "target_date_fund",
+    "balanced_fund",
+    "sector_fund",
+    "real_estate",
+    "alternative",
+    "cash_equivalent",
+)
 
-class InvestmentRecommendationAgent(BaseAgent):
-    """
-    MAF-compatible agent for generating investment recommendations.
-    
-    Capabilities:
-    - Context-aware investment product recommendations
-    - Risk-aligned investment suggestions
-    - Sentiment-driven recommendation timing
-    - Compliance-filtered suggestions
-    - Confidence scoring and rationale
-    - Next-best-action recommendations
-    - Client education suggestions
-    """
-    
-    def __init__(self, settings, name: str = "investment_recommendation", description: str = "Generates context-aware investment recommendations"):
-        """Initialize the investment recommendation agent."""
-        super().__init__(name=name, description=description)
-        
+RELEASE_DRAFT_PENDING_APPROVAL = "draft_pending_approval"
+RELEASE_ADVISOR_REVIEW_ONLY = "advisor_review_only"
+STATUS_DRAFT = "draft"
+STATUS_ABSTAINED = "abstained"
+
+_RISK_LEVELS = {"low", "low_to_moderate", "moderate", "moderate_to_high", "high", "very_high"}
+_CONSERVATIVE_RISK_LEVELS = {"low", "low_to_moderate", "moderate"}
+_PRIORITY = {"high", "medium", "low"}
+_PRIORITY_ORDER = {"high": 3, "medium": 2, "low": 1}
+_RESOURCE_TYPES = {"article", "video", "tool", "meeting", "course"}
+_TIMELINES = {"immediate", "this_week", "this_month", "next_meeting"}
+_RESPONSIBLE = {"advisor", "client", "both"}
+_FLAG_SEVERITY_BLOCKING = {"critical", "high"}
+_MAX_PRODUCTS = 6
+_MAX_ITEMS = 8
+_MAX_EXCERPT_CHARS = 60_000
+
+_PRODUCT_SYSTEM = (
+    "You help a licensed human financial advisor prepare DRAFT discussion points about general product categories. "
+    "You receive only advisor-confirmed structured profile attributes. Base every item strictly on those attributes: do "
+    "not infer or assume any other fact about the client, do not name specific securities, funds, issuers or tickers, "
+    "and do not state expected returns, performance figures, probabilities or guarantees. Your output is reviewed by the "
+    "advisor and a compliance reviewer before anything is shared with a client. Respond with a single JSON object and "
+    "nothing else."
+)
+_GUIDANCE_SYSTEM = (
+    "You help a financial advisor prepare for the next conversation: education topics, next actions and questions to "
+    "explore. You do not recommend products and you do not assess the client's risk tolerance, suitability or product "
+    f"eligibility. {REDACTION_NOTICE} Respond with a single JSON object and nothing else."
+)
+
+
+def _strings(value: Any, limit: int = _MAX_ITEMS, size: int = 400) -> List[str]:
+    return [short_str(item, size) for item in as_list(value)[:limit] if isinstance(item, (str, int, float)) and str(item)]
+
+
+def _sorted_by_priority(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def confidence(item: Dict[str, Any]) -> float:
+        value = item.get("confidence")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+            return 0.0
+        return float(value)
+
+    return sorted(
+        items,
+        key=lambda item: (_PRIORITY_ORDER.get(str(item.get("priority")).lower(), 1), confidence(item)),
+        reverse=True,
+    )
+
+
+def _normalise_product(raw: Any) -> Optional[Dict[str, Any]]:
+    """One model product item -> contract item, or ``None`` when it is not traceable to the confirmed profile."""
+    item = as_dict(raw)
+    product_type = enum_or(item.get("type"), set(PRODUCT_TYPES), "")
+    text = short_str(item.get("recommendation"), 500)
+    used = [
+        name
+        for name in dict.fromkeys(str(entry).strip().lower() for entry in as_list(item.get("profile_attributes_used")))
+        if name in REQUIRED_PROFILE_FIELDS
+    ]
+    if not product_type or not text or not used:
+        return None
+    normalised: Dict[str, Any] = {
+        "type": product_type,
+        "category": "product",
+        "recommendation": text,
+        "rationale": short_str(item.get("rationale"), 800),
+        "risk_level": enum_or(item.get("risk_level"), _RISK_LEVELS, "unspecified"),
+        "priority": enum_or(item.get("priority"), _PRIORITY, "medium"),
+        "profile_attributes_used": used,
+        "implementation_steps": _strings(item.get("implementation_steps"), 6, 300),
+        "expected_outcome": short_str(item.get("expected_outcome"), 400),
+        "disclosure_required": bool(item.get("disclosure_required", True)),
+        "compliance_notes": _strings(item.get("compliance_notes"), 6, 300),
+    }
+    confidence = clamp(item.get("confidence"), 0.0, 1.0)
+    if confidence is not None:
+        normalised["confidence"] = confidence
+    return normalised
+
+
+def _normalise_guidance(raw: Dict[str, Any]) -> Dict[str, Any]:
+    education = []
+    for entry in as_list(raw.get("education_recommendations"))[:_MAX_ITEMS]:
+        entry = as_dict(entry)
+        if entry.get("topic"):
+            education.append(
+                {
+                    "topic": short_str(entry.get("topic"), 200),
+                    "resource_type": enum_or(entry.get("resource_type"), _RESOURCE_TYPES, "article"),
+                    "description": short_str(entry.get("description"), 500),
+                    "priority": enum_or(entry.get("priority"), _PRIORITY, "medium"),
+                    "estimated_time": short_str(entry.get("estimated_time"), 60),
+                }
+            )
+    actions = []
+    for entry in as_list(raw.get("next_best_actions"))[:_MAX_ITEMS]:
+        entry = as_dict(entry)
+        if entry.get("action"):
+            actions.append(
+                {
+                    "action": short_str(entry.get("action"), 400),
+                    "timeline": enum_or(entry.get("timeline"), _TIMELINES, "next_meeting"),
+                    "responsible": enum_or(entry.get("responsible"), _RESPONSIBLE, "advisor"),
+                    "expected_outcome": short_str(entry.get("expected_outcome"), 400),
+                }
+            )
+    guidance = as_dict(raw.get("conversation_guidance"))
+    return {
+        "key_insights": _strings(raw.get("key_insights"), 5, 300),
+        "education_recommendations": education,
+        "next_best_actions": actions,
+        "conversation_guidance": {
+            "suggested_topics": _strings(guidance.get("suggested_topics"), 6, 200),
+            "questions_to_explore": _strings(guidance.get("questions_to_explore"), 6, 300),
+            "concerns_to_address": _strings(guidance.get("concerns_to_address"), 6, 300),
+        },
+        "summary": short_str(raw.get("summary"), 600),
+    }
+
+
+def _blocking_flags(compliance_flags: Optional[Sequence[Any]]) -> int:
+    """How many caller-supplied conduct flags are critical/high (severity only; no free text is read)."""
+    return sum(
+        1
+        for flag in (compliance_flags or [])
+        if str(as_dict(flag).get("severity", "")).strip().lower() in _FLAG_SEVERITY_BLOCKING
+    )
+
+
+class InvestmentRecommendationAgent:
+    """Profile-bound, abstaining, draft-only recommendation preparation for a human advisor."""
+
+    product_types = PRODUCT_TYPES
+
+    def __init__(
+        self,
+        settings: Any,
+        llm: Optional[AdvisorLLM],
+        name: str = "investment_recommendation",
+        description: str = "Prepares draft, advisor-reviewed recommendations bound to the confirmed client profile",
+    ) -> None:
         self.app_settings = settings
-        
-        # Initialize Azure OpenAI client
-        self.client = AsyncAzureOpenAI(
-            api_key=settings.AZURE_OPENAI_API_KEY,
-            api_version=settings.AZURE_OPENAI_API_VERSION,
-            azure_endpoint=settings.AZURE_OPENAI_ENDPOINT
-        )
-        self.deployment = settings.AZURE_OPENAI_DEPLOYMENT
-        
-        # Investment product categories
-        self.product_categories = {
-            "stocks": {
-                "risk_level": "high",
-                "description": "Individual equities",
-                "suitable_for": ["aggressive", "very_aggressive"]
-            },
-            "bonds": {
-                "risk_level": "low",
-                "description": "Fixed income securities",
-                "suitable_for": ["conservative", "moderate"]
-            },
-            "index_funds": {
-                "risk_level": "moderate",
-                "description": "Diversified market index funds",
-                "suitable_for": ["moderate", "aggressive"]
-            },
-            "etfs": {
-                "risk_level": "moderate",
-                "description": "Exchange-traded funds",
-                "suitable_for": ["moderate", "aggressive"]
-            },
-            "mutual_funds": {
-                "risk_level": "moderate",
-                "description": "Actively managed funds",
-                "suitable_for": ["conservative", "moderate", "aggressive"]
-            },
-            "target_date_funds": {
-                "risk_level": "low_to_moderate",
-                "description": "Age-based allocation funds",
-                "suitable_for": ["conservative", "moderate"]
-            },
-            "balanced_funds": {
-                "risk_level": "moderate",
-                "description": "Mixed stock/bond portfolios",
-                "suitable_for": ["moderate"]
-            },
-            "sector_funds": {
-                "risk_level": "high",
-                "description": "Sector-specific investments",
-                "suitable_for": ["aggressive", "very_aggressive"]
-            },
-            "real_estate": {
-                "risk_level": "moderate_to_high",
-                "description": "REITs and real estate funds",
-                "suitable_for": ["moderate", "aggressive"]
-            },
-            "alternatives": {
-                "risk_level": "very_high",
-                "description": "Alternative investments",
-                "suitable_for": ["very_aggressive"]
-            }
-        }
-        
-        logger.info(
-            f"Initialized {self.name}",
-            product_categories=len(self.product_categories)
-        )
-    
+        self.name = name
+        self.description = description
+        # ``llm`` may be ``None``: the deterministic abstention path needs no model, so a missing model must not stop
+        # the service from telling the advisor which profile facts are missing.
+        self._llm = llm
+        self._agents: Dict[str, Any] = {}
+
+    def _require_llm(self) -> AdvisorLLM:
+        if self._llm is None:
+            raise AdvisorConfigError("model_not_configured")
+        return self._llm
+
     @property
     def capabilities(self) -> List[str]:
-        """Agent capabilities."""
         return [
-            "investment_product_recommendations",
-            "risk_aligned_suggestions",
-            "sentiment_aware_timing",
-            "compliance_filtering",
+            "profile_bound_product_category_drafts",
+            "missing_fact_abstention",
             "education_recommendations",
             "next_best_actions",
-            "portfolio_optimization"
+            "conversation_guidance",
+            "conduct_flag_safety_filter",
         ]
-    
-    async def run(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AgentRunResponse:
-        """Execute the agent - REQUIRED by MAF."""
-        logger.info(f"🚀 InvestmentRecommendationAgent.run() called with messages={type(messages)}, kwargs={list(kwargs.keys())}")
-        try:
-            # Normalize messages
-            normalized_messages = self._normalize_messages(messages)
-            logger.info(f"📝 Normalized to {len(normalized_messages)} messages")
-            
-            # Extract context from kwargs
-            session_id = kwargs.get("session_id")
-            sentiment_data = kwargs.get("sentiment_data", {})
-            conversation_context = kwargs.get("conversation_context", "")
-            client_profile = kwargs.get("client_profile", {})
-            
-            if not conversation_context and normalized_messages:
-                last_message = normalized_messages[-1]
-                conversation_context = last_message.text if hasattr(last_message, 'text') else ""
-            
-            logger.info(f"📄 conversation_context length: {len(conversation_context)}")
-            
-            if not conversation_context:
-                logger.warning("⚠️ No conversation context provided, returning error response")
-                return AgentRunResponse(
-                    messages=[ChatMessage(
-                        role=Role.ASSISTANT,
-                        contents=[TextContent(text="Error: No conversation context provided")]
-                    )]
-                )
-            
-            # Generate recommendations
-            result = await self.generate_recommendations(
-                conversation_context=conversation_context,
-                sentiment_data=sentiment_data,
-                session_id=session_id,
-                client_profile=client_profile,
-                context=kwargs
+
+    def _agent(self, key: str, role: ModelRole, instructions: str) -> Any:
+        if key not in self._agents:
+            self._agents[key] = self._require_llm().build_agent(
+                role, name=f"{self.name}_{key}", instructions=instructions, response_format=JSON_OBJECT_FORMAT
             )
-            
-            # Return result as ChatMessage
-            result_text = json.dumps(result, ensure_ascii=False, default=str)
-            logger.info(f"✅ Returning AgentRunResponse with {len(result_text)} chars")
-            response = AgentRunResponse(
-                messages=[ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text=result_text)]
-                )]
-            )
-            logger.info(f"📦 Response object created: {type(response)}, messages count: {len(response.messages)}")
-            return response
-            
-        except Exception as e:
-            logger.error(f"Error in recommendation generation", error=str(e), exc_info=True)
-            return AgentRunResponse(
-                messages=[ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text=f"Error: {str(e)}")]
-                )]
-            )
-    
-    async def run_stream(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AsyncIterable[AgentRunResponseUpdate]:
-        """Stream responses - REQUIRED by MAF."""
-        result = await self.run(messages, thread=thread, **kwargs)
-        
-        for message in result.messages:
-            yield AgentRunResponseUpdate(
-                messages=[message]
-            )
-    
-    def _normalize_messages(
-        self, 
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None
-    ) -> list[ChatMessage]:
-        """Normalize various message formats to list of ChatMessage."""
-        if messages is None:
-            return []
-        
-        if isinstance(messages, str):
-            return [ChatMessage(role=Role.USER, contents=[TextContent(text=messages)])]
-        
-        if isinstance(messages, ChatMessage):
-            return [messages]
-        
-        if isinstance(messages, list):
-            normalized = []
-            for msg in messages:
-                if isinstance(msg, str):
-                    normalized.append(ChatMessage(role=Role.USER, contents=[TextContent(text=msg)]))
-                elif isinstance(msg, ChatMessage):
-                    normalized.append(msg)
-            return normalized
-        
-        return []
-    
+        return self._agents[key]
+
+    def _release_status(self) -> str:
+        required = bool(getattr(self.app_settings, "approval_required", True))
+        return RELEASE_DRAFT_PENDING_APPROVAL if required else RELEASE_ADVISOR_REVIEW_ONLY
+
+    # ------------------------------------------------------------------------------------------ main entry point
     async def generate_recommendations(
         self,
-        conversation_context: str,
-        sentiment_data: Optional[Dict[str, Any]] = None,
+        conversation_context: Union[RedactedText, Sequence[RedactedSegment], None] = None,
         session_id: Optional[str] = None,
-        client_profile: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None
+        client_profile: Optional[ConfirmedClientProfile] = None,
+        compliance_flags: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
+        """Prepare a *draft* recommendation set.
+
+        ``conversation_context`` is redacted text/segments (optional; used only for the education/next-action call).
+        ``client_profile`` is the advisor-confirmed structured profile; without a complete confirmed profile the result
+        is a deterministic abstention and **no model is called**. ``compliance_flags`` may only *remove* higher-risk
+        items and add a review note (conduct flags never select a product).
         """
-        Generate investment recommendations based on conversation and sentiment.
-        
-        Args:
-            conversation_context: Recent conversation text
-            sentiment_data: Sentiment analysis results from InvestmentSentimentAgent
-            session_id: Optional session identifier
-            client_profile: Client information (age, goals, timeline, etc.)
-            context: Additional context
-            
-        Returns:
-            Dictionary containing recommendations with confidence scores
-        """
+        segments = self._segments(conversation_context)
+        profile = client_profile if isinstance(client_profile, ConfirmedClientProfile) else None
         logger.info(
-            "Generating investment recommendations",
+            "recommendations.generate",
             session_id=session_id,
-            has_sentiment=bool(sentiment_data),
-            has_profile=bool(client_profile)
+            has_profile=profile is not None,
+            profile_complete=bool(profile and profile.is_complete),
+            segment_count=len(segments),
         )
-        
-        try:
-            # Extract key sentiment insights
-            investment_readiness = 0.5  # Default
-            risk_tolerance = "moderate"  # Default
-            compliance_flags = []
-            
-            if sentiment_data:
-                if "investment_readiness" in sentiment_data:
-                    readiness_data = sentiment_data["investment_readiness"]
-                    investment_readiness = readiness_data.get("score", 0.5) if isinstance(readiness_data, dict) else 0.5
-                
-                if "risk_tolerance" in sentiment_data:
-                    risk_data = sentiment_data["risk_tolerance"]
-                    risk_tolerance = risk_data.get("level", "moderate") if isinstance(risk_data, dict) else "moderate"
-                
-                compliance_flags = sentiment_data.get("compliance_flags", [])
-            
-            # Build recommendation prompt
-            prompt = self._build_recommendation_prompt(
-                conversation_context=conversation_context,
-                investment_readiness=investment_readiness,
-                risk_tolerance=risk_tolerance,
-                compliance_flags=compliance_flags,
-                client_profile=client_profile,
-                context=context
-            )
-            
-            # Call Azure OpenAI
-            response = await self.client.chat.completions.create(
-                model=self.deployment,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": """You are an expert investment advisor AI assistant specializing in personalized investment recommendations.
-You understand client psychology, risk tolerance, investment products, and compliance requirements.
-Generate recommendations that are:
-- Aligned with client's risk tolerance and goals
-- Timed appropriately based on readiness
-- Compliance-aware and suitable
-- Evidence-based with clear rationale
-- Actionable and specific
+        if profile is None or not profile.is_complete:
+            return self._abstention(session_id, profile, segments)
 
-Provide structured JSON output."""
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ],
-                temperature=0.4,  # Moderate creativity for recommendations
-                response_format={"type": "json_object"}
-            )
-            
-            # Parse response
-            result = json.loads(response.choices[0].message.content)
-            
-            # Enhance with metadata
-            result["metadata"] = {
-                "session_id": session_id,
-                "generated_at": datetime.utcnow().isoformat(),
-                "investment_readiness": investment_readiness,
-                "risk_tolerance": risk_tolerance,
-                "compliance_filtered": len(compliance_flags) > 0,
-                "agent": self.name
-            }
-            
-            # Filter recommendations based on compliance if needed
-            if compliance_flags:
-                result = self._apply_compliance_filters(result, compliance_flags)
-            
-            logger.info(
-                "Recommendations generated",
-                recommendation_count=len(result.get("recommendations", [])),
-                investment_readiness=investment_readiness,
-                risk_tolerance=risk_tolerance
-            )
-            
-            return result
-            
-        except Exception as e:
-            logger.error(f"Failed to generate recommendations", error=str(e), exc_info=True)
-            raise
-    
-    def _build_recommendation_prompt(
-        self,
-        conversation_context: str,
-        investment_readiness: float,
-        risk_tolerance: str,
-        compliance_flags: List[Dict[str, Any]],
-        client_profile: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None
-    ) -> str:
-        """Build specialized prompt for investment recommendations."""
-        
-        # Build client profile section
-        profile_section = ""
-        if client_profile:
-            profile_section = f"""
-
-Client Profile:
-{json.dumps(client_profile, indent=2)}
-"""
-        
-        # Build compliance warning section
-        compliance_section = ""
-        if compliance_flags:
-            compliance_section = f"""
-
-⚠️ COMPLIANCE ALERTS DETECTED:
-{json.dumps(compliance_flags, indent=2)}
-
-CRITICAL: Apply extra caution. Avoid aggressive products. Focus on education and suitability.
-"""
-        
-        # Determine recommendation strategy based on readiness
-        if investment_readiness < 0.3:
-            strategy_guidance = """
-RECOMMENDATION STRATEGY: EDUCATION FIRST
-- Client is NOT ready to invest yet
-- Focus on educational recommendations
-- Suggest learning resources, articles, tools
-- Recommend building understanding before product suggestions
-- Propose initial low-risk steps (savings accounts, emergency fund)
-"""
-        elif investment_readiness < 0.5:
-            strategy_guidance = """
-RECOMMENDATION STRATEGY: INFORMATION GATHERING
-- Client is considering but needs more information
-- Provide balanced educational content
-- Suggest exploratory products (target-date funds, balanced funds)
-- Recommend meeting with advisor for deeper discussion
-- Focus on building confidence through knowledge
-"""
-        elif investment_readiness < 0.7:
-            strategy_guidance = """
-RECOMMENDATION STRATEGY: GUIDED SELECTION
-- Client is leaning toward action
-- Provide specific product recommendations
-- Match to stated risk tolerance
-- Include pros/cons for each suggestion
-- Offer clear next steps
-"""
+        product_task = self._product_call(profile)
+        guidance_task = self._guidance_call(segments) if segments else None
+        if guidance_task is None:
+            products_raw = await product_task
+            guidance = _normalise_guidance({})
         else:
-            strategy_guidance = """
-RECOMMENDATION STRATEGY: ACTION-ORIENTED
-- Client is ready to invest
-- Provide concrete, actionable recommendations
-- Include specific products/allocations
-- Clear implementation steps
-- Timeline for action
-"""
-        
-        prompt = f"""Analyze the following investment advisor-client conversation and generate personalized recommendations.
+            products_raw, guidance_raw = await asyncio.gather(product_task, guidance_task)
+            guidance = _normalise_guidance(guidance_raw)
 
-Conversation Context:
-{conversation_context}{profile_section}
+        products: List[Dict[str, Any]] = []
+        dropped = 0
+        for item in as_list(products_raw.get("investment_recommendations")):
+            normalised = _normalise_product(item)
+            if normalised is None:
+                dropped += 1
+            else:
+                products.append(normalised)
+        limit = max(1, min(_MAX_PRODUCTS, int(getattr(self.app_settings, "max_recommendations_per_session", _MAX_PRODUCTS))))
+        products = _sorted_by_priority(products)[:limit]
 
-Sentiment Insights:
-- Investment Readiness Score: {investment_readiness} (0.0 = not ready, 1.0 = very ready)
-- Risk Tolerance: {risk_tolerance}
-{compliance_section}
+        considerations = _strings(products_raw.get("compliance_considerations"), 8, 400)
+        flagged = _blocking_flags(compliance_flags)
+        if flagged:
+            products = [item for item in products if item.get("risk_level") in _CONSERVATIVE_RISK_LEVELS]
+            considerations.insert(
+                0,
+                "Conduct concerns were flagged for this conversation. Only lower-risk categories are retained; "
+                "compliance review is recommended before any recommendation is discussed with the client.",
+            )
 
-{strategy_guidance}
+        summary = short_str(products_raw.get("summary"), 600) or guidance["summary"]
+        result: Dict[str, Any] = {
+            "status": STATUS_DRAFT,
+            "release_status": self._release_status(),
+            "released_to_client": False,
+            "human_review_required": True,
+            "selection_basis": "confirmed_client_profile",
+            "overall_assessment": {"key_insights": guidance["key_insights"]},
+            "investment_recommendations": products,
+            "education_recommendations": guidance["education_recommendations"],
+            "next_best_actions": guidance["next_best_actions"],
+            "conversation_guidance": guidance["conversation_guidance"],
+            "compliance_considerations": considerations,
+            "summary": summary,
+            "metadata": self._metadata(session_id, segments, profile_confirmed=True)
+            | {"compliance_filtered": bool(flagged), "dropped_untraceable_items": dropped},
+        }
+        logger.info(
+            "recommendations.generated",
+            session_id=session_id,
+            product_count=len(products),
+            dropped_untraceable=dropped,
+            compliance_filtered=bool(flagged),
+        )
+        return result
 
-Provide recommendations in this JSON structure:
+    # ------------------------------------------------------------------------------------------ model calls
+    async def _product_call(self, profile: ConfirmedClientProfile) -> Dict[str, Any]:
+        """Product selection input = the confirmed attribute values only (no transcript, no sentiment)."""
+        attributes = json.dumps(profile.selection_attributes(), indent=2, sort_keys=True)
+        types = "|".join(PRODUCT_TYPES)
+        risks = "|".join(sorted(_RISK_LEVELS))
+        prompt = f"""Prepare draft product-category discussion points for the licensed advisor to review.
 
+Advisor-confirmed client profile (the ONLY facts you may rely on):
+{attributes}
+
+Return JSON in exactly this structure:
 {{
-    "overall_assessment": {{
-        "client_readiness": "not_ready|considering|leaning_toward_action|ready_to_invest",
-        "recommended_approach": "education|information_gathering|guided_selection|action_oriented",
-        "key_insights": ["insight1", "insight2", "insight3"]
-    }},
-    
     "investment_recommendations": [
         {{
-            "type": "stock|bond|index_fund|etf|mutual_fund|target_date_fund|balanced_fund|sector_fund|real_estate|alternative|education|action",
-            "category": "product|education|next_step",
-            "recommendation": "Specific recommendation text",
-            "rationale": "Why this recommendation fits the client",
-            "confidence": <float 0.0-1.0>,
-            "risk_level": "low|moderate|high|very_high",
+            "type": "{types}",
+            "recommendation": "general category-level discussion point (no specific securities, funds or tickers)",
+            "rationale": "how the confirmed attributes support this category",
+            "profile_attributes_used": ["risk_tolerance|investment_objective|time_horizon|liquidity_needs|investment_experience"],
+            "risk_level": "{risks}",
             "priority": "high|medium|low",
-            "suitable_for": {{
-                "risk_tolerance": ["conservative|moderate|aggressive|very_aggressive"],
-                "investment_readiness": <float 0.0-1.0 minimum threshold>,
-                "time_horizon": "short_term|medium_term|long_term"
-            }},
-            "implementation_steps": ["step1", "step2"],
-            "expected_outcome": "What this achieves",
-            "disclosure_required": true|false,
-            "compliance_notes": ["any compliance considerations"]
+            "confidence": <float 0.0-1.0, your own uncalibrated estimate>,
+            "implementation_steps": ["step"],
+            "expected_outcome": "what the advisor would aim to achieve (no return figures)",
+            "disclosure_required": true,
+            "compliance_notes": ["disclosure or suitability note for the reviewer"]
         }}
     ],
-    
-    "education_recommendations": [
-        {{
-            "topic": "Topic to learn about",
-            "resource_type": "article|video|tool|meeting|course",
-            "description": "What this covers",
-            "priority": "high|medium|low",
-            "estimated_time": "Time to complete"
-        }}
-    ],
-    
-    "next_best_actions": [
-        {{
-            "action": "Specific action for advisor or client",
-            "timeline": "immediate|this_week|this_month|next_meeting",
-            "responsible": "advisor|client|both",
-            "expected_outcome": "What this achieves"
-        }}
-    ],
-    
-    "conversation_guidance": {{
-        "suggested_topics": ["topic1", "topic2"],
-        "questions_to_explore": ["question1", "question2"],
-        "concerns_to_address": ["concern1", "concern2"]
-    }},
-    
-    "compliance_considerations": [
-        "Any suitability, disclosure, or regulatory notes"
-    ],
-    
-    "summary": "2-3 sentence summary of recommendations and strategy"
+    "compliance_considerations": ["suitability, disclosure or regulatory note for the reviewer"],
+    "summary": "2-3 sentences describing the draft for the advisor"
 }}
 
-IMPORTANT GUIDELINES:
-1. **Investment Readiness Alignment**: Only recommend investment products if readiness > 0.5
-2. **Risk Tolerance Matching**: Match products to stated risk tolerance (conservative→bonds, aggressive→stocks)
-3. **Compliance First**: If compliance flags exist, err on conservative side
-4. **Suitability**: Ensure recommendations match client goals, timeline, and circumstances
-5. **Education Priority**: If client shows confusion or low readiness, prioritize education
-6. **Specificity**: Be specific (e.g., "S&P 500 index fund" not just "fund")
-7. **Balanced View**: Include both opportunities and risks
-8. **Actionable**: Provide clear next steps
+RULES:
+1. Use only the confirmed attributes above. Every item must list the attributes it relies on in profile_attributes_used.
+2. Do not assume, infer or invent anything else about the client (age, income, holdings, goals, emotions, readiness).
+3. Do not name specific securities, funds, issuers or tickers. Do not state expected returns, probabilities or guarantees.
+4. If the confirmed attributes do not support a recommendation, return an empty investment_recommendations list and say why in compliance_considerations.
+5. Include a balanced view of benefits and risks for every item and mark disclosure_required accurately."""
+        return await self._require_llm().run_json(
+            self._agent("products", ModelRole.SPECIALIST, _PRODUCT_SYSTEM), prompt, purpose="recommendation_products"
+        )
 
-Generate thoughtful, personalized recommendations based strictly on the conversation context and sentiment data."""
-        
-        return prompt
-    
-    def _apply_compliance_filters(
-        self,
-        recommendations: Dict[str, Any],
-        compliance_flags: List[Dict[str, Any]]
+    async def _guidance_call(self, segments: List[RedactedSegment]) -> Dict[str, Any]:
+        """Education / next actions from redacted text only: no profile, no sentiment, no product output."""
+        fitted, truncated = fit_segments(segments, _MAX_EXCERPT_CHARS)
+        excerpt = join_segments(fitted)
+        note = "\n(The middle of a long conversation was omitted to fit.)" if truncated else ""
+        prompt = f"""Prepare advisor-facing preparation notes from this redacted advisor-client conversation.
+{wrap_transcript(excerpt)}{note}
+
+Return JSON in exactly this structure:
+{{
+    "key_insights": ["insight about what the client wants to understand or decide"],
+    "education_recommendations": [
+        {{"topic": "topic to explain", "resource_type": "article|video|tool|meeting|course", "description": "what it covers", "priority": "high|medium|low", "estimated_time": "time to complete"}}
+    ],
+    "next_best_actions": [
+        {{"action": "specific action for the advisor or client", "timeline": "immediate|this_week|this_month|next_meeting", "responsible": "advisor|client|both", "expected_outcome": "what it achieves"}}
+    ],
+    "conversation_guidance": {{
+        "suggested_topics": ["topic"],
+        "questions_to_explore": ["question"],
+        "concerns_to_address": ["concern"]
+    }},
+    "summary": "2-3 sentences"
+}}
+
+RULES: Do not recommend products, assess risk tolerance or suitability, or infer facts about the client that were not stated. Base everything strictly on the conversation."""
+        return await self._require_llm().run_json(
+            self._agent("guidance", ModelRole.SPECIALIST, _GUIDANCE_SYSTEM), prompt, purpose="recommendation_guidance"
+        )
+
+    # ------------------------------------------------------------------------------------------ helpers
+    @staticmethod
+    def _segments(context: Union[RedactedText, Sequence[RedactedSegment], None]) -> List[RedactedSegment]:
+        if context is None:
+            return []
+        if isinstance(context, RedactedText):
+            return [RedactedSegment(text=require_redacted(context, "recommendation context"))] if context.text else []
+        return [segment for segment in require_redacted_segments(context, "recommendation context") if segment.text.text]
+
+    def _metadata(self, session_id: Optional[str], segments: List[RedactedSegment], *, profile_confirmed: bool) -> Dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "generated_at": utc_now_iso(),
+            "agent": self.name,
+            "selection_basis": "confirmed_client_profile",
+            "profile_confirmed": profile_confirmed,
+            "uses_sentiment_or_readiness": False,
+            "ai_generated": True,
+            "human_review_required": True,
+            "confidence_note": "Model-stated and uncalibrated; not a measured accuracy or performance figure.",
+            "conversation_segments_used": len(segments),
+        }
+
+    def _abstention(
+        self, session_id: Optional[str], profile: Optional[ConfirmedClientProfile], segments: List[RedactedSegment]
     ) -> Dict[str, Any]:
-        """Apply compliance filtering to recommendations."""
-        
-        # Check severity of compliance concerns
-        has_critical = any(
-            flag.get("severity") in ["critical", "high"]
-            for flag in compliance_flags
-        )
-        
-        if has_critical:
-            logger.warning(
-                "Critical compliance concerns detected - filtering aggressive recommendations",
-                flag_count=len(compliance_flags)
-            )
-            
-            # Filter out high-risk recommendations
-            filtered_recs = []
-            for rec in recommendations.get("investment_recommendations", []):
-                if rec.get("risk_level") not in ["very_high", "high"]:
-                    # Keep lower-risk recommendations
-                    filtered_recs.append(rec)
-                    
-                    # Add compliance note
-                    if "compliance_notes" not in rec:
-                        rec["compliance_notes"] = []
-                    rec["compliance_notes"].append(
-                        "Filtered for suitability due to conversation compliance concerns"
-                    )
-            
-            recommendations["investment_recommendations"] = filtered_recs
-            
-            # Add overall compliance note
-            if "compliance_considerations" not in recommendations:
-                recommendations["compliance_considerations"] = []
-            
-            recommendations["compliance_considerations"].insert(
-                0,
-                "CRITICAL: Compliance concerns detected in conversation. Recommendations filtered to conservative options only. Recommend compliance review before proceeding."
-            )
-        
-        return recommendations
-    
-    async def filter_recommendations_by_risk(
-        self,
-        recommendations: List[Dict[str, Any]],
-        risk_tolerance: str
-    ) -> List[Dict[str, Any]]:
-        """Filter recommendations to match risk tolerance."""
-        
-        filtered = []
-        for rec in recommendations:
-            suitable_for = rec.get("suitable_for", {})
-            suitable_risk = suitable_for.get("risk_tolerance", [])
-            
-            if risk_tolerance in suitable_risk:
-                filtered.append(rec)
-            else:
-                logger.debug(
-                    "Filtering out recommendation due to risk mismatch",
-                    recommendation=rec.get("recommendation", "")[:50],
-                    client_risk=risk_tolerance,
-                    suitable_for=suitable_risk
-                )
-        
-        return filtered
-    
-    async def prioritize_recommendations(
-        self,
-        recommendations: List[Dict[str, Any]],
-        max_count: int = 5
-    ) -> List[Dict[str, Any]]:
-        """Prioritize and limit recommendations by confidence and priority."""
-        
-        # Sort by priority (high first) and confidence (high first)
-        priority_map = {"high": 3, "medium": 2, "low": 1}
-        
-        sorted_recs = sorted(
-            recommendations,
-            key=lambda r: (
-                priority_map.get(r.get("priority", "low"), 1),
-                r.get("confidence", 0.0)
-            ),
-            reverse=True
-        )
-        
-        return sorted_recs[:max_count]
-    
+        """Deterministic result for a missing/unconfirmed/incomplete profile. No model is called."""
+        if profile is None:
+            reason = "profile_missing"
+            missing = [*REQUIRED_PROFILE_FIELDS, "confirmation"]
+        else:
+            missing = profile.missing_facts()
+            reason = "profile_unconfirmed" if missing == ["confirmation"] else "profile_incomplete"
+        readable = ", ".join(name.replace("_", " ") for name in missing)
+        logger.info("recommendations.abstained", session_id=session_id, reason=reason, missing=len(missing))
+        return {
+            "status": STATUS_ABSTAINED,
+            "abstention_reason": reason,
+            "missing_facts": missing,
+            "release_status": self._release_status(),
+            "released_to_client": False,
+            "human_review_required": True,
+            "selection_basis": "confirmed_client_profile",
+            "overall_assessment": {"key_insights": []},
+            "investment_recommendations": [],
+            "education_recommendations": [],
+            "next_best_actions": [
+                {
+                    "action": f"Confirm the client's structured profile with the client before recommendations are prepared (needed: {readable})",
+                    "timeline": "immediate",
+                    "responsible": "advisor",
+                    "expected_outcome": "Recommendations are drafted only from facts the advisor has confirmed",
+                }
+            ],
+            "conversation_guidance": {"suggested_topics": [], "questions_to_explore": [], "concerns_to_address": []},
+            "compliance_considerations": [
+                "No recommendation was prepared: the confirmed profile is missing or incomplete. "
+                "Sentiment, readiness and tone are never used in place of profile facts."
+            ],
+            "summary": "No product recommendations were prepared because the client's structured profile is not fully confirmed.",
+            "metadata": self._metadata(session_id, segments, profile_confirmed=bool(profile and profile.confirmed)),
+        }
+
+    async def prioritize_recommendations(self, recommendations: List[Dict[str, Any]], max_count: int = 5) -> List[Dict[str, Any]]:
+        """Order recommendation items by priority then stated confidence (pure sort; no suitability logic)."""
+        items = [as_dict(item) for item in as_list(recommendations) if isinstance(item, dict)]
+        return _sorted_by_priority(items)[: max(0, int(max_count))]
+
     def get_capabilities(self) -> Dict[str, Any]:
-        """Return agent capabilities for the planner."""
+        """Capability description for the planner / API (no secrets)."""
         return {
             "agent_name": self.name,
             "description": self.description,
             "capabilities": self.capabilities,
-            "product_categories": list(self.product_categories.keys()),
+            "product_categories": list(PRODUCT_TYPES),
+            "required_profile_attributes": list(REQUIRED_PROFILE_FIELDS),
             "output_formats": ["json"],
-            "specialized_features": [
-                "sentiment_aware_timing",
-                "risk_tolerance_matching",
-                "compliance_filtering",
-                "investment_readiness_gating"
-            ]
+            "specialized_features": ["profile_bound_selection", "missing_fact_abstention", "draft_pending_approval"],
+            "limitations": [
+                "selection is bound solely to the advisor-confirmed structured profile; sentiment/readiness are never used",
+                "output is a draft for the advisor: never released to the client by this app (durable approval is a later phase)",
+                "category-level only: no specific securities, return figures or guarantees",
+            ],
         }
+
+
+__all__ = [
+    "InvestmentRecommendationAgent",
+    "PRODUCT_TYPES",
+    "RELEASE_ADVISOR_REVIEW_ONLY",
+    "RELEASE_DRAFT_PENDING_APPROVAL",
+    "STATUS_ABSTAINED",
+    "STATUS_DRAFT",
+]

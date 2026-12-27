@@ -1,7 +1,5 @@
-"""
-Persistence Package for Deep Research Application
-"""
+"""Persistence package for the Deep Research application (shared accelerator Cosmos store)."""
 
-from .cosmos_memory import CosmosMemoryStore, get_cosmos_store
+from .research_repository import PersistenceUnavailableError, ResearchRepository
 
-__all__ = ["CosmosMemoryStore", "get_cosmos_store"]
+__all__ = ["PersistenceUnavailableError", "ResearchRepository"]

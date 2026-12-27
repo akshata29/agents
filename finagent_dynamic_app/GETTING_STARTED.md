@@ -15,7 +15,7 @@ finagent_dynamic_app/
 ├─ frontend/             # React + Vite dashboard
 ├─ docs/                 # Quickstart, synthesis pattern, screenshots
 ├─ scripts/              # PowerShell helpers for setup and dev workflow
-├─ deploy.ps1            # Azure deployment automation
+├─ deploy.ps1            # Local image build; legacy deployment disabled
 ├─ deploy_mcp.ps1        # Yahoo Finance MCP deployment
 └─ README.md             # Product overview and architecture
 ```
@@ -24,24 +24,36 @@ Key files worth skimming on day one:
 
 - `backend/app/services/task_orchestrator.py` – Plan management and execution logic.
 - `backend/app/agents/` – Financial specialist implementations.
-- `backend/app/persistence/cosmos_memory.py` – Cosmos DB integration.
+- `backend/app/persistence/finagent_state_repository.py` – Cosmos DB state repository (shared `accelerator_common` store, read-only legacy fallback).
 - `frontend/src/components/` – Plan view, approval cards, execution monitor, and history browser.
 
 ## Local Environment Checklist
 
-1. **Install prerequisites** – Python 3.11+, Node.js 18+, Azure OpenAI GPT-4o deployment, FMP API key. Optional: Cosmos DB + Application Insights for state and telemetry.
+1. **Install prerequisites** – Python 3.11+, a supported Node.js LTS release, Azure CLI sign-in, model access, an FMP key, and Cosmos DB. Cosmos requires a reachable endpoint, pre-created database/container and scoped data-plane access. A successful backend startup does not prove that the data plane is reachable.
 2. **Copy the backend template** – `copy backend/.env.template backend/.env` and fill in Azure OpenAI, FMP, Cosmos, storage, and telemetry settings.
-3. **Install dependencies** – `pip install -r backend/requirements.txt`, `pip install -r backend/mcp_servers/requirements.txt`, and `npm install` inside `frontend/`.
-4. **Start services** – Use three terminals or run `scripts/dev.ps1` to launch backend, Yahoo Finance MCP server, and frontend dev server.
-5. **Verify** – Visit `http://localhost:5173`, submit a research objective, approve the plan, and ensure agent outputs populate the dashboard.
+3. **Install dependencies** – From `backend\`, install `requirements.txt` with `constraints-local-maf128.txt` in a Python environment. Run `npm install` in `frontend\`. The local OpenAI SDK pin remains below the plan target.
+4. **Start services** – Run `pwsh .\dev.ps1` from this directory. It starts the backend, verifies its per-launch identity and readiness, then starts authenticated Yahoo MCP and the frontend. The frontend authenticates each backend connection before forwarding a delegated token. The launcher creates ephemeral per-launch secrets; do not copy them into configuration.
+5. **Verify** – Use the private browser tab opened by the frontend launcher. A full test requires working Cosmos access, model access, and the data-provider entitlements for the selected steps.
 
 See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for expanded commands and troubleshooting tips.
+
+## Build the application image
+
+With Docker and its daemon available, run from the repository root:
+
+```powershell
+pwsh .\finagent_dynamic_app\deploy.ps1 -BuildOnly
+```
+
+This builds `finagent-dynamic-backend:latest` locally using the repository root as the build context. It does not sign in to Azure, push an image, or deploy the application or MCP server. The Linux image uses the frozen root constraints, excluding only the Windows-only `pywin32` pin, and installs `accelerator_common` non-editably.
+
+The Dockerfile-specific `Dockerfile.dockerignore` restricts the root build context to required FinAgent and shared-package inputs, excluding environment files, common private-key filenames/formats, caches, virtual environments, other accelerators, and local history. This does not replace secret scanning or inspection of the actual context on the approved builder. Use a trusted builder. The script's legacy App Service deployment path is disabled; a later deployment must use the approved Caldova Azure Container Apps topology, private networking, and Key Vault references through the deployment approval process.
 
 ## Helpful Scripts
 
 - `scripts/setup_backend.ps1` – Creates a virtual environment, installs packages, and prepares `.env` for you.
 - `scripts/setup_frontend.ps1` – Installs Node dependencies and seeds `.env`.
-- `scripts/dev.ps1` – Launches backend, frontend, and MCP server in one terminal using background jobs.
+- `dev.ps1` – Launches the authenticated Yahoo MCP server, backend, and local-authenticated frontend.
 
 ## Documentation Path
 
@@ -54,7 +66,7 @@ See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for expanded commands and trouble
 - Add new financial data sources by extending `backend/app/agents/` and registering tools with the orchestrator.
 - Customize the plan approval flow in `frontend/src/components/PlanView.tsx` and `StepCard.tsx`.
 - Enable telemetry by providing an `APPLICATIONINSIGHTS_CONNECTION_STRING` and confirming logs arrive in Azure.
-- Prepare for production by testing `deploy.ps1` against a sandbox Azure subscription.
+- Prepare for production using the approved Container Apps deployment process; `deploy.ps1` currently supports local image builds only.
 
 ## Support
 

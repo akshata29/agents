@@ -1,0 +1,35 @@
+{
+  "name": "AI Accelerators MAF 1.x & Azure Bicep Dev Container",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.11-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/azure-cli:1": {
+      "installBicep": true,
+      "version": "latest"
+    },
+    "ghcr.io/devcontainers/features/powershell:1": {
+      "version": "latest"
+    },
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "20"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-azuretools.vscode-bicep",
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "ms-vscode.powershell"
+      ],
+      "settings": {
+        "bicep.enableSurveys": false,
+        "python.defaultInterpreterPath": "/usr/local/bin/python"
+      }
+    }
+  },
+  "remoteEnv": {
+    "ACCEL_PROFILE": "local",
+    "OBS_ENVIRONMENT": "local"
+  }
+}

@@ -12,7 +12,7 @@ from typing import Optional
 
 import pandas as pd
 import yfinance as yf
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 
 # Define enums for parameter validation
@@ -42,8 +42,7 @@ class RecommendationType(str, Enum):
     upgrades_downgrades = "upgrades_downgrades"
 
 
-# Initialize FastMCP server
-yfinance_server = FastMCP(
+yfinance_server = MCPServer(
     "yfinance",
     instructions="""
 # Yahoo Finance MCP Server
@@ -435,32 +434,4 @@ async def get_recommendations(ticker: str, recommendation_type: str, months_back
 
 
 if __name__ == "__main__":
-    import sys
-    import os
-    
-    # Check command line arguments for transport type
-    transport = "sse"  # Default to SSE (HTTP)
-    port = 8001  # Default port to avoid conflict with backend on 8000
-    
-    if len(sys.argv) > 1:
-        if sys.argv[1] == "--stdio":
-            transport = "stdio"
-        elif sys.argv[1] == "--sse":
-            transport = "sse"
-            if len(sys.argv) > 2:
-                port = int(sys.argv[2])
-    
-    if transport == "sse":
-        print(f"Starting Yahoo Finance MCP server with SSE transport")
-        print(f"Server will be available at: http://localhost:{port}/sse")
-        print("Press Ctrl+C to stop the server")
-        
-        # Get the SSE ASGI app from FastMCP
-        import uvicorn
-        app = yfinance_server.sse_app
-        
-        # Run with uvicorn on custom port
-        uvicorn.run(app, host="127.0.0.1", port=port)
-    else:
-        print("Starting Yahoo Finance MCP server (stdio mode)...")
-        yfinance_server.run(transport="stdio")
+    raise SystemExit("Start the authenticated server with python -m mcp_servers.main")

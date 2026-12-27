@@ -1,7 +1,24 @@
-"""
-Data Models Package for Deep Research Application
-"""
+"""Data models package for the Deep Research application."""
 
-from .persistence_models import ResearchSession, ResearchRun
+from .file_models import (
+    DocumentContent,
+    DocumentSource,
+    FileMetadata,
+    FileType,
+    FileUploadResponse,
+    ProcessingStatus,
+    ResearchContext,
+)
+from .persistence_models import ResearchRun, ResearchSession
 
-__all__ = ["ResearchSession", "ResearchRun"]
+__all__ = [
+    "DocumentContent",
+    "DocumentSource",
+    "FileMetadata",
+    "FileType",
+    "FileUploadResponse",
+    "ProcessingStatus",
+    "ResearchContext",
+    "ResearchRun",
+    "ResearchSession",
+]

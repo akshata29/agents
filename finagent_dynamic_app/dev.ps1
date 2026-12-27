@@ -1,48 +1,74 @@
-#!/usr/bin/env pwsh
-<#
-.SYNOPSIS
-    Start both backend and frontend for finagent_dynamic_app
+$ErrorActionPreference = 'Stop'
 
-.DESCRIPTION
-    Starts the FastAPI backend and React frontend in separate PowerShell windows
-#>
-
-Write-Host "=============================================" -ForegroundColor Green
-Write-Host "Financial Research - Dynamic Planning" -ForegroundColor Green
-Write-Host "Starting Development Environment" -ForegroundColor Green
-Write-Host "=============================================" -ForegroundColor Green
-Write-Host ""
-
-$ErrorActionPreference = "Stop"
-
-# Check if in correct directory
-if (!(Test-Path "backend") -or !(Test-Path "frontend")) {
-    Write-Host "ERROR: Must run from finagent_dynamic_app root directory" -ForegroundColor Red
-    exit 1
+$backend = Join-Path $PSScriptRoot 'backend\start.ps1'
+$frontend = Join-Path $PSScriptRoot 'frontend\start.ps1'
+$mcp = Join-Path $PSScriptRoot 'backend\mcp_servers\start.ps1'
+$backendDir = Join-Path $PSScriptRoot 'backend'
+$python = @(
+    (Join-Path $backendDir '.venv\Scripts\python.exe'),
+    (Join-Path $backendDir 'venv\Scripts\python.exe'),
+    (Join-Path $PSScriptRoot '..\.venv-finagent-maf128\Scripts\python.exe'),
+    (Join-Path $PSScriptRoot '..\.venv-maf128\Scripts\python.exe')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $python) { throw 'No backend Python environment found.' }
+foreach ($port in 8000, 8001, 5173) {
+    if (Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) {
+        throw "Port $port is already in use; stop the existing service before starting FinAgent."
+    }
 }
 
-# Start backend in new window
-Write-Host "Starting Backend Server..." -ForegroundColor Cyan
-Start-Process pwsh -ArgumentList "-NoExit", "-Command", "cd backend; .\start.ps1"
+$bytes = [byte[]]::new(32)
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+$env:MCP_API_KEY = [Convert]::ToHexString($bytes)
+$bytes = [byte[]]::new(32)
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+$env:FINAGENT_LOCAL_BACKEND_SECRET = [Convert]::ToHexString($bytes)
+$env:YAHOO_FINANCE_MCP_URL = 'http://127.0.0.1:8001/mcp'
+function Stop-OwnedTree([int]$rootId) {
+    $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$rootId"
+    foreach ($child in $children) { Stop-OwnedTree ([int]$child.ProcessId) }
+    Stop-Process -Id $rootId -ErrorAction SilentlyContinue
+}
+function Wait-ForProbe([string]$module, $process) {
+    Push-Location $backendDir
+    try {
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $process.Refresh()
+            if ($process.HasExited) { return $false }
+            & $python -m $module 2>$null
+            if ($LASTEXITCODE -eq 0) { return $true }
+            Start-Sleep -Seconds 1
+        }
+        return $false
+    } finally {
+        Pop-Location
+    }
+}
 
-# Wait a moment for backend to start
-Write-Host "Waiting for backend to initialize..." -ForegroundColor Yellow
-Start-Sleep -Seconds 3
+$backendProcess = $null
+$mcpProcess = $null
+try {
+    $backendProcess = Start-Process pwsh -ArgumentList '-File', "`"$backend`"" -PassThru
+    if (-not (Wait-ForProbe 'app.infra.local_backend_probe' $backendProcess)) {
+        throw 'The local backend failed its per-launch identity and readiness check.'
+    }
+    $mcpProcess = Start-Process pwsh -ArgumentList '-File', "`"$mcp`"" -PassThru
+    if (-not (Wait-ForProbe 'mcp_servers.probe' $mcpProcess)) {
+        throw 'Yahoo MCP did not pass its authenticated protocol readiness check.'
+    }
+    $frontendProcess = Start-Process pwsh -ArgumentList '-File', "`"$frontend`"" -PassThru
+    Start-Sleep -Seconds 2
+    $frontendProcess.Refresh()
+    if ($frontendProcess.HasExited) { throw 'The local frontend failed to start.' }
+} catch {
+    if ($frontendProcess) { Stop-OwnedTree $frontendProcess.Id }
+    if ($mcpProcess) { Stop-OwnedTree $mcpProcess.Id }
+    if ($backendProcess) { Stop-OwnedTree $backendProcess.Id }
+    throw
+}
 
-# Start frontend in new window
-Write-Host "Starting Frontend Server..." -ForegroundColor Cyan
-Start-Process pwsh -ArgumentList "-NoExit", "-Command", "cd frontend; .\start.ps1"
-
-Write-Host ""
-Write-Host "=============================================" -ForegroundColor Green
-Write-Host "Development servers starting..." -ForegroundColor Green
-Write-Host "=============================================" -ForegroundColor Green
-Write-Host ""
-Write-Host "Backend:  http://localhost:8000" -ForegroundColor Cyan
-Write-Host "Frontend: http://localhost:5173" -ForegroundColor Cyan
-Write-Host "API Docs: http://localhost:8000/docs" -ForegroundColor Cyan
-Write-Host ""
-Write-Host "Check the opened terminal windows for logs" -ForegroundColor Yellow
-Write-Host ""
-Write-Host "Press Ctrl+C in each window to stop servers" -ForegroundColor Yellow
-Write-Host ""
+Write-Host 'FinAgent servers are starting in separate windows.'
+Write-Host 'Frontend: use the private browser session opened by the frontend launcher.'
+Write-Host 'Backend:  http://127.0.0.1:8000'
+Write-Host 'Yahoo MCP: http://127.0.0.1:8001/mcp (authenticated)'
+Write-Host 'Check both windows for startup or service-access errors.'

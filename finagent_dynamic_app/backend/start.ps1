@@ -1,40 +1,27 @@
-#!/usr/bin/env pwsh
-<#
-.SYNOPSIS
-    Start the finagent_dynamic_app backend server
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
 
-.DESCRIPTION
-    Starts the FastAPI backend server with hot reload enabled
-#>
-
-Write-Host "Starting Financial Research API - Dynamic Planning" -ForegroundColor Green
-Write-Host "=============================================" -ForegroundColor Green
-Write-Host ""
-
-# Check if virtual environment exists
-if (!(Test-Path "venv")) {
-    Write-Host "Virtual environment not found. Creating..." -ForegroundColor Yellow
-    python -m venv venv
+$candidates = @(
+    (Join-Path $PSScriptRoot '.venv\Scripts\python.exe'),
+    (Join-Path $PSScriptRoot 'venv\Scripts\python.exe'),
+    (Join-Path $PSScriptRoot '..\..\.venv-finagent-maf128\Scripts\python.exe'),
+    (Join-Path $PSScriptRoot '..\..\.venv-maf128\Scripts\python.exe')
+)
+$python = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $python) {
+    throw 'No backend Python environment found. Install the documented backend requirements first.'
+}
+if (-not (Test-Path -LiteralPath '.env')) {
+    throw 'backend\.env is missing. Configure it using .env.template before starting.'
 }
 
-# Activate virtual environment
-Write-Host "Activating virtual environment..." -ForegroundColor Cyan
-& .\venv\Scripts\Activate.ps1
-
-# Check if .env exists
-if (!(Test-Path ".env")) {
-    Write-Host "WARNING: .env file not found!" -ForegroundColor Red
-    Write-Host "Copy .env.example to .env and configure your settings" -ForegroundColor Yellow
-    Write-Host ""
-    Read-Host "Press Enter to continue anyway"
+$commonSource = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\accelerator_common\src'))
+$env:PYTHONPATH = if ($env:PYTHONPATH) {
+    "$commonSource$([System.IO.Path]::PathSeparator)$env:PYTHONPATH"
+} else {
+    $commonSource
 }
 
-# Start the server
-Write-Host ""
-Write-Host "Starting server on http://localhost:8000" -ForegroundColor Green
-Write-Host "API Documentation: http://localhost:8000/docs" -ForegroundColor Cyan
-Write-Host ""
-Write-Host "Press Ctrl+C to stop the server" -ForegroundColor Yellow
-Write-Host ""
-
-uvicorn app.main:app --reload --port 8000 --host 0.0.0.0
+Write-Host 'Starting FinAgent backend on http://127.0.0.1:8000'
+& $python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+exit $LASTEXITCODE

@@ -6,9 +6,8 @@ import { Cpu, Zap, AlertCircle, CheckCircle2, Info } from 'lucide-react';
 interface DeploymentInfo {
   deployment_name: string;
   model_name: string;
-  model_version: string;
-  capacity: number;
-  sku_name: string;
+  model_version?: string | null;
+  role?: string;
 }
 
 interface ModelConfig {
@@ -173,7 +172,7 @@ export function ModelSelector({ depth, selectedModel, onModelSelect }: ModelSele
                 >
                   {deployment.model_name} ({deployment.deployment_name})
                   {isRecommended ? ' ⭐ Recommended' : ''}
-                  {` - Capacity: ${deployment.capacity}`}
+                  {deployment.role ? ` - ${deployment.role}` : ''}
                 </option>
               );
             })}
@@ -186,9 +185,10 @@ export function ModelSelector({ depth, selectedModel, onModelSelect }: ModelSele
                 <div className="flex items-center gap-2">
                   <Info className="w-3 h-3" />
                   <span>
-                    {deployments.find((d) => d.deployment_name === currentModel)?.model_name} •{' '}
-                    {deployments.find((d) => d.deployment_name === currentModel)?.model_version} •{' '}
-                    SKU: {deployments.find((d) => d.deployment_name === currentModel)?.sku_name}
+                    {deployments.find((d) => d.deployment_name === currentModel)?.model_name}
+                    {deployments.find((d) => d.deployment_name === currentModel)?.role
+                      ? ` • role: ${deployments.find((d) => d.deployment_name === currentModel)?.role}`
+                      : ''}
                   </span>
                 </div>
               )}
@@ -204,7 +204,8 @@ export function ModelSelector({ depth, selectedModel, onModelSelect }: ModelSele
           {depth === 'exhaustive' && (
             <span>
               Exhaustive mode uses advanced models with higher temperature ({modelConfig?.temperature ?? '0.7'}) for creative,
-              comprehensive analysis. Reasoning models (o1/o3) may be used for complex synthesis.
+              comprehensive analysis. Reasoning-class models may be used for complex synthesis; they ignore the
+              temperature setting.
             </span>
           )}
           {depth === 'comprehensive' && (
@@ -231,7 +232,7 @@ export function ModelSelector({ depth, selectedModel, onModelSelect }: ModelSele
       {/* Available Models Count */}
       {deployments && (
         <div className="text-xs text-slate-500 text-center">
-          {deployments.length} model{deployments.length !== 1 ? 's' : ''} available in your Azure OpenAI deployment
+          {deployments.length} model{deployments.length !== 1 ? 's' : ''} available through the model gateway
         </div>
       )}
     </div>

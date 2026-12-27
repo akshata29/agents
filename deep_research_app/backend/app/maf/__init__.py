@@ -1,20 +1,22 @@
-"""Lightweight Microsoft Agent Framework integration utilities for Deep Research app."""
+"""Microsoft Agent Framework (GA) integration utilities for the Deep Research app.
+
+There is exactly one execution engine: the GA ``WorkflowBuilder`` graph in
+``app.maf_workflow`` (plus the ``agent_framework.orchestrations`` builders wrapped by
+:class:`ResearchOrchestrator`). The retired declarative YAML engine and the unused MCP stub
+no longer exist.
+"""
 
 from .settings import Settings  # noqa: F401
 from .registry import AgentRegistry  # noqa: F401
-from .observability import ObservabilityService  # noqa: F401
-from .mcp_client import MCPClient  # noqa: F401
-from .orchestrator import MagenticOrchestrator, ExecutionContext  # noqa: F401
-from .workflows.engine import WorkflowEngine, WorkflowStatus, TaskStatus  # noqa: F401
+from .observability import ObservabilityService, init_observability  # noqa: F401
+from .orchestrator import ExecutionContext, OrchestrationError, ResearchOrchestrator  # noqa: F401
 
 __all__ = [
     "Settings",
     "AgentRegistry",
     "ObservabilityService",
-    "MCPClient",
-    "MagenticOrchestrator",
+    "init_observability",
+    "ResearchOrchestrator",
+    "OrchestrationError",
     "ExecutionContext",
-    "WorkflowEngine",
-    "WorkflowStatus",
-    "TaskStatus",
 ]

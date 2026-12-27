@@ -43,12 +43,28 @@ class StepPatch(BaseModel):
 
 
 class ChatConfirmRequest(BaseModel):
-    """Request payload for confirming or modifying a generated plan."""
+    """Request payload for confirming or modifying a generated plan.
+
+    Continuing (autonomous execution) requires EXPLICIT per-step approval: list the
+    approved step ids in ``approved_step_ids`` or set ``approve_all_steps`` to true.
+    A bare ``continue`` is rejected so chat confirm can never silently bypass the
+    step-approval gate.
+    """
 
     task_id: str
     session_id: Optional[str] = None
     action: Literal["continue", "modify"] = "continue"
     steps: Optional[List[StepPatch]] = Field(default=None, description="Step edits allowed prior to execution")
+    approved_step_ids: Optional[List[str]] = Field(
+        default=None, description="Step ids the caller explicitly approves for autonomous execution"
+    )
+    approve_all_steps: bool = Field(
+        default=False, description="Explicit opt-in approving every step currently in the plan"
+    )
+    approval_hashes: Dict[str, str] = Field(
+        default_factory=dict, description="Hashes of the exact reviewed steps"
+    )
+    plan_approval_hash: Optional[str] = Field(default=None, description="Hash of the exact reviewed plan")
 
 
 class ChatConfirmResponse(BaseModel):

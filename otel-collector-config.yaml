@@ -1,13 +1,51 @@
+# LOCAL DEVELOPMENT ONLY - never a production exporter (EC-27).
+#
+# Production and staging export directly from the process with the Azure Monitor OpenTelemetry
+# distro; the Collector -> Azure Monitor path relies on community-supported contrib components and
+# is deliberately not used. This Collector only fans local telemetry into the Aspire Dashboard.
+#
+# Start it with scripts/dev/start-otel.ps1 (repo-relative; no machine-specific paths).
+#
+# Safety defaults (P01-T03 / DL-12):
+#   * loopback bind only (127.0.0.1) - local telemetry stays off the LAN
+#   * memory_limiter + batch, and an attributes/scrub processor that deletes auth material
+#   * debug exporter at `basic` verbosity (the old `detailed` printed every attribute)
 receivers:
   otlp:
     protocols:
       grpc:
-        endpoint: 0.0.0.0:4317
+        endpoint: 127.0.0.1:4317
       http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+  batch: {}
+  # Defense-in-depth for developers who enable ENABLE_SENSITIVE_DATA locally: never forward
+  # credential or delegated-identity material, and never forward query text / transcripts.
+  attributes/scrub:
+    actions:
+      - { key: http.request.header.authorization, action: delete }
+      - { key: http.request.header.x-ms-query-source-authorization, action: delete }
+      - { key: http.request.header.x-ms-client-principal, action: delete }
+      - { key: http.request.header.x-ms-token-aad-access-token, action: delete }
+      - { key: http.request.header.ocp-apim-subscription-key, action: delete }
+      - { key: http.request.header.x-api-key, action: delete }
+      - { key: http.request.header.cookie, action: delete }
+      - { key: http.response.header.set-cookie, action: delete }
+      - { key: db.query.text, action: delete }
+      - { key: db.statement, action: delete }
+      - { key: url.query, action: delete }
 
 exporters:
   debug:
-    verbosity: detailed
+    verbosity: basic # use `detailed` only through a local, uncommitted override
+  otlp/aspire:
+    endpoint: 127.0.0.1:18889 # Aspire Dashboard OTLP/gRPC (UI on :18888)
+    tls:
+      insecure: true
 
 service:
   telemetry:
@@ -18,10 +56,13 @@ service:
   pipelines:
     traces:
       receivers: [otlp]
-      exporters: [debug]
+      processors: [memory_limiter, attributes/scrub, batch]
+      exporters: [otlp/aspire, debug]
     metrics:
       receivers: [otlp]
-      exporters: [debug]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/aspire, debug]
     logs:
       receivers: [otlp]
-      exporters: [debug]
+      processors: [memory_limiter, attributes/scrub, batch]
+      exporters: [otlp/aspire, debug]

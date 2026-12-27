@@ -10,8 +10,8 @@ $ErrorActionPreference = "Stop"
 
 # Get the script directory
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RootDir = Split-Path -Parent (Split-Path -Parent $ScriptDir)
-$FrameworkDir = Join-Path $RootDir "framework"
+$RootDir = Split-Path -Parent $ScriptDir
+$ConstraintsFile = Join-Path $RootDir "constraints-maf128.txt"
 $BackendDir = Join-Path $ScriptDir "backend"
 $FrontendDir = Join-Path $ScriptDir "frontend"
 
@@ -57,7 +57,7 @@ Write-Host "==================================" -ForegroundColor Cyan
 Write-Host "Installing backend dependencies..." -ForegroundColor Yellow
 Push-Location $BackendDir
 try {
-    python -m pip install -r requirements.txt --quiet
+    python -m pip install -r requirements.txt -c $ConstraintsFile --quiet
     Write-Host "✓ Backend dependencies installed" -ForegroundColor Green
     
     # Create .env if it doesn't exist
@@ -65,7 +65,7 @@ try {
     $EnvExample = Join-Path $BackendDir ".env.example"
     if (-not (Test-Path $EnvFile)) {
         Copy-Item $EnvExample $EnvFile
-        Write-Host "✓ Created .env file (please configure with your API keys)" -ForegroundColor Yellow
+        Write-Host "✓ Created .env file (set the endpoints; the backend is keyless, so no API keys are needed)" -ForegroundColor Yellow
     } else {
         Write-Host "✓ .env file already exists" -ForegroundColor Green
     }
@@ -104,11 +104,11 @@ Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "1. Configure your environment:" -ForegroundColor White
-Write-Host "   Edit backend/.env with your API keys" -ForegroundColor Gray
+Write-Host "   Edit backend/.env with your endpoints (keyless: sign in with 'az login'; see backend/.env.example)" -ForegroundColor Gray
 Write-Host ""
 Write-Host "2. Start the backend:" -ForegroundColor White
 Write-Host "   cd deep_research_app/backend" -ForegroundColor Gray
-Write-Host "   python app/main.py" -ForegroundColor Gray
+Write-Host "   uvicorn app.main:app --reload --port 8000" -ForegroundColor Gray
 Write-Host ""
 Write-Host "3. Start the frontend (in a new terminal):" -ForegroundColor White
 Write-Host "   cd deep_research_app/frontend" -ForegroundColor Gray

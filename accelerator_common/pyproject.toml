@@ -1,0 +1,92 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "accelerator-common"
+version = "0.0.1"
+description = "Shared foundation for the AI accelerator apps (P01: settings, identity, foundry, persistence, observability)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+# Base install: GA / Production-Stable packages only. No pre-release package may
+# resolve here (enforced by scripts/check_prerelease.py).
+# NOTE: opentelemetry-instrumentation-* use upstream "0.NNbN" versioning (contrib
+# instrumentation is published as beta by the OpenTelemetry project) and
+# azure-core-tracing-opentelemetry is beta-only; both are documented allowances in
+# scripts/check_prerelease.py.
+#
+# P00 RESOLUTION FINDING (2026-12-16): the plan target is agent-framework-core==1.28.0,
+# agent-framework-foundry>=2.1.0, agent-framework-openai>=1.19.0 and openai>=3.71.0.
+# Those versions exist on public pypi.org, but this build host can only reach the
+# corporate feed (packagefeedproxy.microsoft.io), which lags (latest core 1.27.0,
+# foundry 2.0.0, openai-integration 1.18.2, openai 3.66.0) and files.pythonhosted.org
+# is unreachable. The four lines marked TARGET below therefore carry the highest
+# versions that actually resolve here; constraints-maf128.txt freezes exactly what was
+# verified. Restore the TARGET pins (and re-run scripts/verify_maf_surface.py) in P01-T01
+# as soon as the feed or a public-PyPI build runner serves them.
+dependencies = [
+    "agent-framework-core>=1.27.0,<2",            # TARGET ==1.28.0
+    "agent-framework-foundry>=2.0.0,<3",          # TARGET >=2.1.0,<3
+    "agent-framework-orchestrations>=1.4.2,<2",
+    "agent-framework-openai>=1.18.2,<2",          # TARGET >=1.19.0,<2
+    "azure-ai-projects>=2.12.0,<3",
+    "openai>=3.66.0,<4",                          # TARGET >=3.71.0,<4
+    "azure-identity>=1.27.1,<2",
+    "azure-cosmos>=4.7.0,<5",
+    "azure-monitor-opentelemetry>=1.8.13,<2",
+    "azure-core-tracing-opentelemetry==1.0.0b13",
+    "mcp>=2.3.0,<3",
+    "pydantic>=2.11.3,<3",
+    "pydantic-settings>=2.6.0,<3",
+    "PyJWT[crypto]>=2.8.0,<3",                     # Entra JWT validation via JWKS (COND-SEC-04)
+    "httpx[http2]>=0.28.1,<1",
+    "structlog>=24.1.0,<26",
+    "opentelemetry-instrumentation-fastapi>=0.48b0,<1",
+    "opentelemetry-instrumentation-httpx>=0.48b0,<1",
+]
+
+[project.optional-dependencies]
+# Microsoft 365 Agents SDK (Council architect condition #3): GA line only.
+m365 = [
+    "microsoft-agents-hosting-core>=1.11.0,<2",
+    "microsoft-agents-hosting-aiohttp>=1.11.0,<2",
+    "microsoft-agents-authentication-msal>=1.11.0,<2",
+]
+# Foundry IQ knowledge-base retrieval (GA SDK).
+foundry-iq = ["azure-search-documents>=12.1.0,<13"]
+# Local / OTLP telemetry export (GA OpenTelemetry exporter). Production uses the Azure Monitor distro.
+otlp = ["opentelemetry-exporter-otlp-proto-grpc>=1.27,<2"]
+# PREVIEW extras below: pre-release packages, opt-in only (FEATURE_* flags default false).
+ai-search-beta = ["agent-framework-azure-ai-search==1.0.0b261208"]
+hosted-responses = [
+    "agent-framework-foundry-hosting==1.0.0rc1",
+    "agent-framework-foundry-hosting-responses==1.0.0rc1",
+    "azure-ai-agentserver-core>=2.3.0,<3",
+    "azure-ai-agentserver-responses>=2.4.0,<3",
+]
+hosted-invocations = [
+    "agent-framework-foundry-hosting-invocations==1.0.0rc1",
+    "azure-ai-agentserver-invocations>=1.3.0,<2",
+]
+a2a = [
+    "agent-framework-a2a==1.0.0b261215",
+    "a2a-sdk>=1.4.1,<2",
+]
+declarative = ["agent-framework-declarative>=2.0.0,<3"]
+purview = ["agent-framework-purview==1.0.0b261112"]
+eval = [
+    "azure-ai-evaluation>=1.18.12,<2",
+    "azure-ai-contentsafety>=1.0.0,<2",
+    "jsonschema>=4.22,<5",
+]
+# Isolated from runtime images: pins pyrit.
+redteam = ["azure-ai-evaluation[redteam]>=1.18.12,<2"]
+dev = [
+    "pytest>=8.3,<9",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/accelerator_common"]

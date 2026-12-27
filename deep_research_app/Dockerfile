@@ -52,9 +52,6 @@ ENV PYTHONPATH="/app:${PYTHONPATH}"
 COPY deep_research_app/backend/app /app/app
 COPY deep_research_app/backend/requirements.txt /app/
 
-# Copy workflows directory
-COPY deep_research_app/workflows /workflows
-
 # Copy built frontend static files to be served by FastAPI
 COPY --from=frontend-builder /app/frontend/dist /app/static
 

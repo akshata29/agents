@@ -6,27 +6,24 @@
  */
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { marked } from 'marked';
 import { Play, CheckCircle, XCircle, Clock, TrendingUp, Users, Zap, Activity } from 'lucide-react';
 import { Plan, Step, AgentMessage, apiClient } from '../lib/api';
+import { renderSafeMarkdown } from '../lib/markdown';
+import { committedReplyFallback } from '../chat/summaryOutput';
 import { TaskInjection } from './TaskInjection';
-
-// Configure marked for better output
-marked.setOptions({
-  breaks: true,
-  gfm: true,
-});
 
 interface PlanViewProps {
   plan: Plan;
-  onApprove: (stepId: string) => void;
-  onReject: (stepId: string, reason?: string) => void;
+  onDecidePlan: (approved: boolean) => Promise<void>;
+  onApprove: (stepId: string) => Promise<void>;
+  onReject: (stepId: string, reason?: string) => Promise<void>;
   onRefreshPlan?: () => Promise<void>; // Add refresh callback
   isExecuting?: boolean;
 }
 
 export const PlanView: React.FC<PlanViewProps> = ({
   plan,
+  onDecidePlan,
   onApprove,
   onReject,
   onRefreshPlan,
@@ -34,8 +31,10 @@ export const PlanView: React.FC<PlanViewProps> = ({
 }) => {
   const [selectedStep, setSelectedStep] = useState<string | null>(null);
   const [processingSteps, setProcessingSteps] = useState<Set<string>>(new Set());
+  const [decidingPlan, setDecidingPlan] = useState(false);
   const [stepMessages, setStepMessages] = useState<AgentMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
   
   // Use ref to always have the latest plan without causing re-renders
   const planRef = useRef(plan);
@@ -49,11 +48,6 @@ export const PlanView: React.FC<PlanViewProps> = ({
     if (selectedStep && plan.steps) {
       const stepExists = plan.steps.some(s => s.id === selectedStep);
       if (!stepExists) {
-        console.log('Selected step not found in current plan, clearing selection', {
-          selectedStep,
-          planId: plan.id,
-          availableSteps: plan.steps.map(s => s.id)
-        });
         setSelectedStep(null);
       }
     }
@@ -62,20 +56,29 @@ export const PlanView: React.FC<PlanViewProps> = ({
   // Fetch messages when selected step changes
   useEffect(() => {
     if (!selectedStep || !plan.session_id) return;
+    setStepMessages([]);
+    setMessagesError(null);
+    let cancelled = false;
+    let latestRequest = 0;
 
     const fetchMessages = async () => {
+      const requestId = ++latestRequest;
       setLoadingMessages(true);
       try {
         const allMessages = await apiClient.getMessagesByPlan(plan.session_id, plan.id);
         // Filter messages for the selected step
         const filtered = allMessages.filter(msg => msg.step_id === selectedStep);
-        console.log('Fetched messages for step:', selectedStep, 'Count:', filtered.length, 'Messages:', filtered);
-        setStepMessages(filtered);
-      } catch (error) {
-        console.error('Failed to fetch messages:', error);
-        setStepMessages([]);
+        if (!cancelled && requestId === latestRequest) {
+          setStepMessages(filtered);
+          setMessagesError(null);
+        }
+      } catch {
+        if (!cancelled && requestId === latestRequest) {
+          setMessagesError('Unable to load step messages. Check service access.');
+          setStepMessages([]);
+        }
       } finally {
-        setLoadingMessages(false);
+        if (!cancelled && requestId === latestRequest) setLoadingMessages(false);
       }
     };
 
@@ -88,16 +91,6 @@ export const PlanView: React.FC<PlanViewProps> = ({
                         status === 'failed' || 
                         status === 'rejected';
       
-      // Debug logging
-      console.log('Checking step terminal status:', {
-        stepId,
-        status,
-        isTerminal,
-        hasStepData: !!stepData,
-        totalStepsInPlan: currentPlan.steps?.length || 0,
-        stepIds: currentPlan.steps?.map(s => s.id) || []
-      });
-      
       return isTerminal;
     };
 
@@ -106,25 +99,22 @@ export const PlanView: React.FC<PlanViewProps> = ({
     
     // Check if step is already terminal - if so, don't start polling
     if (isStepTerminal(selectedStep)) {
-      console.log('Step already in terminal state, skipping polling');
-      return;
+      return () => { cancelled = true; };
     }
     
     // Set up polling only for non-terminal steps
-    console.log('Starting polling for non-terminal step:', selectedStep);
     const pollInterval = setInterval(async () => {
       if (isStepTerminal(selectedStep)) {
-        console.log('Step reached terminal state, stopping polling');
+        await fetchMessages();
         clearInterval(pollInterval);
         return;
       }
       
-      console.log('Polling for messages...');
       await fetchMessages();
     }, 2000);
     
     return () => {
-      console.log('Cleanup: stopping polling for step:', selectedStep);
+      cancelled = true;
       clearInterval(pollInterval);
     };
   }, [selectedStep, plan.session_id, plan.id]);
@@ -172,11 +162,12 @@ export const PlanView: React.FC<PlanViewProps> = ({
   };
 
   const canApprove = (step: Step) => {
-    const isPending = ['planned', 'awaiting_feedback'].includes(step.status);
-    const { met: dependenciesMet, hasRejectedDeps } = checkDependenciesMet(step);
-    
-    // Allow approval if dependencies are met OR if dependencies are rejected (user can decide to proceed anyway)
-    return isPending && (dependenciesMet || hasRejectedDeps);
+    const isPending = ['planned', 'awaiting_feedback', 'action_requested'].includes(step.status);
+    const dependenciesMet = (step.dependencies || []).every(id => {
+      const dependency = plan.steps?.find(candidate => candidate.id === id);
+      return dependency && ['completed', 'rejected'].includes(dependency.status);
+    });
+    return plan.plan_approved && isPending && dependenciesMet;
   };
 
   const handleApprove = async (stepId: string) => {
@@ -184,7 +175,11 @@ export const PlanView: React.FC<PlanViewProps> = ({
     try {
       await onApprove(stepId);
     } finally {
-      // Keep it in processing state - it will update when the plan refreshes
+      setProcessingSteps(prev => {
+        const next = new Set(prev);
+        next.delete(stepId);
+        return next;
+      });
     }
   };
 
@@ -193,7 +188,11 @@ export const PlanView: React.FC<PlanViewProps> = ({
     try {
       await onReject(stepId, reason);
     } finally {
-      // Keep it in processing state - it will update when the plan refreshes
+      setProcessingSteps(prev => {
+        const next = new Set(prev);
+        next.delete(stepId);
+        return next;
+      });
     }
   };
 
@@ -251,13 +250,10 @@ export const PlanView: React.FC<PlanViewProps> = ({
             result = result.replace(/\\'/g, "'");
             result = result.replace(/\\\\/g, '\\');
             
-            console.log('Extracted result field:', result.substring(0, 200) + '...');
             return result;
           }
         }
-      } catch (error) {
-        console.log('String extraction failed:', error);
-      }
+      } catch { /* Fall back to the original text. */ }
     }
     
     // Try standard JSON parsing as fallback
@@ -276,9 +272,7 @@ export const PlanView: React.FC<PlanViewProps> = ({
             return String(parsed[field]);
           }
         }
-      } catch (error) {
-        console.log('JSON parse failed, using original');
-      }
+      } catch { /* Fall back to the original text. */ }
     }
     
     // If all parsing fails, return as-is
@@ -326,6 +320,29 @@ export const PlanView: React.FC<PlanViewProps> = ({
                 <h2 className="text-lg font-semibold text-white">Research Plan</h2>
               </div>
               <p className="text-sm text-slate-300 line-clamp-2">{plan.initial_goal}</p>
+              {plan.plan_approved ? (
+                <p className="mt-2 text-sm text-green-300">
+                  Plan approved{plan.plan_approver ? ` by ${plan.plan_approver}` : ''}
+                </p>
+              ) : plan.overall_status === 'in_progress' && (
+                <div className="mt-3 flex items-center gap-2">
+                  <span className="text-sm text-yellow-300">Review the plan before deciding.</span>
+                  {[true, false].map(approved => (
+                    <button
+                      key={String(approved)}
+                      type="button"
+                      disabled={decidingPlan}
+                      onClick={async () => {
+                        setDecidingPlan(true);
+                        try { await onDecidePlan(approved); } finally { setDecidingPlan(false); }
+                      }}
+                      className="rounded border border-slate-500 px-2 py-1 text-sm disabled:opacity-40"
+                    >
+                      {approved ? 'Approve plan' : 'Reject plan'}
+                    </button>
+                  ))}
+                </div>
+              )}
               {plan.ticker && (
                 <div className="mt-2 inline-flex items-center gap-1 px-2 py-1 bg-primary-500/20 border border-primary-500/30 rounded text-xs font-semibold text-primary-400">
                   <TrendingUp className="w-3 h-3" />
@@ -438,11 +455,21 @@ export const PlanView: React.FC<PlanViewProps> = ({
                     )}
                     {step.tools && step.tools.length > 0 && (
                       <span className="px-2 py-0.5 bg-blue-500/20 border border-blue-500/30 rounded text-xs font-mono text-blue-300">
-                        {step.tools[0]}
+                        {step.tools.join(', ')}
                       </span>
                     )}
                   </div>
-                  <p className="text-slate-100 text-sm font-medium mb-1 line-clamp-1">{step.action}</p>
+                  <p className="text-slate-100 text-sm font-medium mb-1">{step.action}</p>
+                  {step.parameters && Object.keys(step.parameters).length > 0 && (
+                    <p className="mb-1 break-all text-xs text-slate-400">
+                      Parameters: {JSON.stringify(step.parameters)}
+                    </p>
+                  )}
+                  {step.required_artifacts && step.required_artifacts.length > 0 && (
+                    <p className="mb-1 text-xs text-slate-400">
+                      Required artifacts: {step.required_artifacts.join(', ')}
+                    </p>
+                  )}
                   <div className="text-xs text-slate-400">
                     <span>Agent: {step.agent}</span>
                     {step.dependencies && step.dependencies.length > 0 && (
@@ -473,7 +500,7 @@ export const PlanView: React.FC<PlanViewProps> = ({
                 </div>
 
                 {/* Compact Action Buttons */}
-                {canApprove(step) && (
+                {['planned', 'awaiting_feedback', 'action_requested'].includes(step.status) && (
                   <div className="flex gap-1" onClick={(e) => e.stopPropagation()}>
                     {(() => {
                       const { hasRejectedDeps } = checkDependenciesMet(step);
@@ -484,7 +511,7 @@ export const PlanView: React.FC<PlanViewProps> = ({
                       return (
                         <button
                           onClick={() => handleApprove(step.id)}
-                          disabled={isExecuting || isStepProcessing(step.id)}
+                          disabled={isExecuting || isStepProcessing(step.id) || !canApprove(step)}
                           title={approveTitle}
                           className={`p-2 ${hasRejectedDeps ? 'bg-orange-600 hover:bg-orange-700' : 'bg-success-600 hover:bg-success-700'} text-white rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed`}
                         >
@@ -499,7 +526,7 @@ export const PlanView: React.FC<PlanViewProps> = ({
                           handleReject(step.id, reason || undefined);
                         }
                       }}
-                      disabled={isExecuting || isStepProcessing(step.id)}
+                      disabled={!plan.plan_approved || isExecuting || isStepProcessing(step.id)}
                       title="Reject"
                       className="p-2 bg-error-600 hover:bg-error-700 text-white rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                     >
@@ -555,10 +582,12 @@ export const PlanView: React.FC<PlanViewProps> = ({
 
               {/* Agent Messages - show progress and final result */}
               <div className="flex-1 flex flex-col min-h-0 space-y-3">
+                {messagesError && <p role="alert" className="text-sm text-red-300">{messagesError}</p>}
                 {stepMessages.length > 0 ? (
                   (() => {
                     // Check if we have a result message
-                    const hasResult = stepMessages.some(m => m.message_type === 'action_response');
+                    const hasResult = stepMessages.some(m => m.message_type === 'action_response')
+                      || Boolean(committedReplyFallback(selectedStepData, stepMessages));
                     const hasError = stepMessages.some(m => m.message_type === 'error');
                     
                     return stepMessages.map((msg) => (
@@ -583,9 +612,7 @@ export const PlanView: React.FC<PlanViewProps> = ({
                             </div>
                             <div 
                               className="flex-1 p-5 bg-slate-900 rounded-lg border border-slate-600 overflow-y-auto shadow-inner custom-scrollbar prose prose-invert prose-sm max-w-none"
-                              dangerouslySetInnerHTML={{ 
-                                __html: marked(extractResult(msg.content)) as string
-                              }}
+                              dangerouslySetInnerHTML={renderSafeMarkdown(extractResult(msg.content))}
                               style={{
                                 fontSize: '0.875rem',
                                 lineHeight: '1.6',
@@ -604,6 +631,11 @@ export const PlanView: React.FC<PlanViewProps> = ({
                             </div>
                           </div>
                         )}
+                        {stepMessages.length > 0 && committedReplyFallback(selectedStepData, stepMessages) && (
+                          <div className="flex-1 p-5 bg-slate-900 rounded-lg border border-slate-600 overflow-y-auto shadow-inner custom-scrollbar prose prose-invert prose-sm max-w-none"
+                            dangerouslySetInnerHTML={renderSafeMarkdown(extractResult(selectedStepData.agent_reply!))}
+                          />
+                        )}
                       </div>
                     ));
                   })()
@@ -618,9 +650,7 @@ export const PlanView: React.FC<PlanViewProps> = ({
                         </div>
                         <div 
                           className="flex-1 p-5 bg-slate-900 rounded-lg border border-slate-600 overflow-y-auto shadow-inner custom-scrollbar prose prose-invert prose-sm max-w-none"
-                          dangerouslySetInnerHTML={{ 
-                            __html: marked(extractResult(selectedStepData.agent_reply)) as string
-                          }}
+                          dangerouslySetInnerHTML={renderSafeMarkdown(extractResult(selectedStepData.agent_reply))}
                           style={{
                             fontSize: '0.875rem',
                             lineHeight: '1.6',

@@ -1,6 +1,6 @@
-"""Persistence layer for pattern executions."""
+"""Persistence layer for pattern executions (domain repository over ``accelerator_common.CosmosStore``)."""
 
-from .cosmos_memory import CosmosMemoryStore
-from .persistence_models import PatternSession, PatternExecution
+from .pattern_repository import PatternRepository
+from .persistence_models import PatternExecution, PatternSession
 
-__all__ = ["CosmosMemoryStore", "PatternSession", "PatternExecution"]
+__all__ = ["PatternRepository", "PatternSession", "PatternExecution"]

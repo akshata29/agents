@@ -7,13 +7,13 @@ Manages document selection, content retrieval, and source attribution.
 
 import structlog
 from typing import List, Dict, Any, Optional
-from pathlib import Path
 
-from ..models.file_models import DocumentSource, ResearchContext, FileMetadata
+from ..models.file_models import DocumentSource, ResearchContext
 from ..services.file_handler import FileHandler
 from ..services.tavily_search_service import (
     TavilySearchService,
-    Source,
+    TavilyUnavailableError,
+    TavilySearchError,
     ensure_sources_dict,
 )
 
@@ -29,12 +29,15 @@ class DocumentResearchService:
     - Combine document and web sources
     - Attribute sources properly
     - Create hybrid research context
+
+    Every document is only ever read on behalf of its owner: callers pass the authenticated user id and
+    documents that belong to anyone else are skipped (they are treated exactly like missing documents).
     """
     
     def __init__(
         self,
         file_handler: FileHandler,
-        tavily_service: TavilySearchService
+        tavily_service: Optional[TavilySearchService]
     ):
         """Initialize document research service."""
         self.file_handler = file_handler
@@ -43,13 +46,13 @@ class DocumentResearchService:
     
     async def get_available_documents(
         self,
-        user_id: Optional[str] = None
+        user_id: str
     ) -> List[Dict[str, Any]]:
         """
-        Get list of available processed documents for selection.
+        Get list of the user's available processed documents for selection.
         
         Args:
-            user_id: Optional user ID filter
+            user_id: The authenticated user (documents of other users are never listed)
             
         Returns:
             List of document summaries for UI dropdown
@@ -60,7 +63,7 @@ class DocumentResearchService:
             {
                 "id": doc.id,
                 "filename": doc.filename,
-                "file_type": doc.file_type,
+                "file_type": doc.file_type.value,
                 "file_size": doc.file_size,
                 "upload_date": doc.upload_timestamp.isoformat(),
                 "word_count": doc.metadata.get("word_count", 0),
@@ -73,15 +76,20 @@ class DocumentResearchService:
         self,
         query: str,
         selected_document_ids: List[str],
+        user_id: str,
         max_web_results: int = 5,
         search_depth: str = "advanced"
     ) -> ResearchContext:
         """
         Create hybrid research context combining documents and web search.
+
+        The web part is the REAL Tavily fallback and only runs when it is configured and enabled; when it is
+        not (or the request fails) the context contains the documents only - never substitute data.
         
         Args:
             query: Research query
             selected_document_ids: IDs of documents to include
+            user_id: The authenticated user (only their documents are read)
             max_web_results: Maximum web search results
             search_depth: Tavily search depth
             
@@ -90,7 +98,7 @@ class DocumentResearchService:
         """
         logger.info(
             "Creating research context",
-            query=query,
+            query_length=len(query),
             document_count=len(selected_document_ids)
         )
         
@@ -99,17 +107,24 @@ class DocumentResearchService:
         document_context_parts = []
         
         for doc_id in selected_document_ids:
-            doc_source = await self._get_document_source(doc_id, query)
+            doc_source = await self._get_document_source(doc_id, query, user_id)
             if doc_source:
                 document_sources.extend(ensure_sources_dict(doc_source["sources"]))
                 document_context_parts.append(doc_source["context"])
         
-        # Perform web search
-        web_search_result = await self.tavily_service.search(
-            query=query,
-            max_results=max_web_results,
-            search_depth=search_depth
-        )
+        # Perform web search (optional real fallback)
+        web_search_result: Dict[str, Any] = {}
+        if self.tavily_service is not None:
+            try:
+                web_search_result = await self.tavily_service.search(
+                    query=query,
+                    max_results=max_web_results,
+                    search_depth=search_depth
+                )
+            except TavilyUnavailableError:
+                logger.info("Web search fallback unavailable; using documents only")
+            except TavilySearchError as exc:
+                logger.warning("Web search failed; using documents only", error_type=type(exc).__name__)
         
         # Convert web sources to dictionary format
         web_sources = [
@@ -159,7 +174,8 @@ class DocumentResearchService:
     async def _get_document_source(
         self,
         file_id: str,
-        query: str
+        query: str,
+        user_id: str
     ) -> Optional[Dict[str, Any]]:
         """
         Retrieve and format document content as a research source.
@@ -167,6 +183,7 @@ class DocumentResearchService:
         Args:
             file_id: File identifier
             query: Research query (for relevance scoring)
+            user_id: The authenticated user; a document owned by anyone else is treated as missing
             
         Returns:
             Dictionary with sources and formatted context
@@ -177,9 +194,13 @@ class DocumentResearchService:
             if not metadata:
                 logger.warning("Document metadata not found", file_id=file_id)
                 return None
+
+            if not user_id or metadata.user_id != user_id:
+                logger.warning("Document not owned by the requesting user; skipped", file_id=file_id)
+                return None
             
             # Get markdown content
-            markdown_content = await self.file_handler.get_document_content(file_id)
+            markdown_content = await self.file_handler.get_content_for(metadata)
             if not markdown_content:
                 logger.warning("Document content not found", file_id=file_id)
                 return None
@@ -214,7 +235,7 @@ class DocumentResearchService:
         except Exception as e:
             logger.error(
                 "Failed to get document source",
-                error=str(e),
+                error_type=type(e).__name__,
                 file_id=file_id
             )
             return None
@@ -248,13 +269,15 @@ class DocumentResearchService:
     
     async def get_document_stats(
         self,
-        document_ids: List[str]
+        document_ids: List[str],
+        user_id: str
     ) -> Dict[str, Any]:
         """
-        Get aggregated statistics for selected documents.
+        Get aggregated statistics for selected documents (only those owned by ``user_id``).
         
         Args:
             document_ids: List of document IDs
+            user_id: The authenticated user; documents owned by anyone else are ignored
             
         Returns:
             Dictionary with aggregated stats
@@ -263,10 +286,12 @@ class DocumentResearchService:
         total_words = 0
         total_size = 0
         file_types = {}
+        counted = 0
         
         for doc_id in document_ids:
             metadata = await self.file_handler.get_metadata(doc_id)
-            if metadata:
+            if metadata and user_id and metadata.user_id == user_id:
+                counted += 1
                 total_pages += metadata.metadata.get("page_count", 0)
                 total_words += metadata.metadata.get("word_count", 0)
                 total_size += metadata.file_size
@@ -275,7 +300,7 @@ class DocumentResearchService:
                 file_types[file_type] = file_types.get(file_type, 0) + 1
         
         return {
-            "document_count": len(document_ids),
+            "document_count": counted,
             "total_pages": total_pages,
             "total_words": total_words,
             "total_size_mb": round(total_size / (1024 * 1024), 2),

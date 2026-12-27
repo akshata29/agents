@@ -1,14 +1,12 @@
 """
-Microsoft Agent Framework - Multi-Agent Orchestration Patterns
-Common module providing agent factory and utilities.
+Microsoft Agent Framework (GA) - Multi-Agent Orchestration Patterns
+Common module providing the agent factory, GA tools and workflow helpers.
 """
 
-from .agents import AgentFactory, get_weather, search_web, calculate_metrics, generate_report
+from .agents import AgentFactory, calculate_metrics, generate_report
 
 __all__ = [
-    'AgentFactory',
-    'get_weather', 
-    'search_web',
-    'calculate_metrics',
-    'generate_report'
+    "AgentFactory",
+    "calculate_metrics",
+    "generate_report",
 ]

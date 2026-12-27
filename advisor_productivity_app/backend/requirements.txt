@@ -1,50 +1,24 @@
-# FastAPI and core web framework
-fastapi
-uvicorn[standard]
-python-multipart
-websockets
+# Advisor Productivity backend - GA Microsoft Agent Framework on the shared accelerator_common foundation.
+#
+# Install from THIS directory (advisor_productivity_app/backend) so the relative path below resolves:
+#     pip install -r requirements.txt -c ../../constraints-maf128.txt
+# accelerator_common pins agent-framework-core / -foundry / -orchestrations / -openai, azure-ai-projects,
+# openai, azure-identity, azure-cosmos, azure-monitor-opentelemetry, httpx, structlog, pydantic, PyJWT and
+# the OTel instrumentation centrally. The bare `agent-framework` meta-package (agent-framework-core[all])
+# is intentionally NOT used, and there is deliberately no direct `requests` / `openai` / `agent-framework*`
+# pin here. Rollback evidence for the retired pre-GA surface stays in constraints-legacy.txt; it is frozen
+# history and must never be combined with this file.
+../../accelerator_common
 
-# Pydantic for data validation
-pydantic>=2.11.3  # Required by a2a-sdk
-pydantic-settings
+# Web API (uvicorn[standard] supplies the `websockets` runtime for the Speech/Sentiment/Entity/Recommendation sockets)
+fastapi>=0.115.0,<1
+uvicorn[standard]>=0.32.0,<1
+python-multipart>=0.0.12,<1  # multipart parsing for POST /transcription/upload
+python-dotenv>=1.0.1,<2
+aiohttp>=3.10.0,<4  # async transport used by azure-ai-textanalytics.aio, azure-cosmos.aio and azure-identity.aio
 
-# Microsoft Agent Framework
-agent-framework
+# Keyless Azure AI services used directly by this app (Microsoft Entra token credentials only; no keys):
+azure-cognitiveservices-speech>=1.53.1,<2  # live Speech-to-Text; SpeechConfig(token_credential=...) for Entra auth
+azure-ai-textanalytics>=5.4.0,<6  # managed Azure AI Language PII detection (TextAnalyticsClient.recognize_pii_entities)
 
-# Azure dependencies (app-specific, not covered by framework)
-azure-identity
-azure-ai-documentintelligence  # Document Intelligence SDK
-azure-cognitiveservices-speech  # Speech Services
-azure-storage-blob
-azure-cosmos
-azure-ai-textanalytics
-
-# AI/ML
-openai>=1.99.0  # Updated to match agent-framework requirement
-
-# Logging & Telemetry
-structlog
-python-dotenv
-aiofiles
-httpx>=0.28.1  # Updated to match a2a-sdk requirement
-
-# Date/time handling
-python-dateutil
-
-# JSON handling
-orjson
-
-# Environment and configuration
-environs==11.0.0
-
-# Testing
-pytest==8.3.3
-pytest-asyncio==0.24.0
-pytest-cov==6.0.0
-black==24.10.0
-ruff==0.7.3
-
-# Code quality
-isort==5.13.2
-mypy==1.11.2
-flake8==7.1.1
+# Tests (optional):  pip install "pytest>=8.3,<10" "pytest-asyncio>=0.24"

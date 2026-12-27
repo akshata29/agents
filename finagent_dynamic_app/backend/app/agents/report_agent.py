@@ -7,12 +7,13 @@ Generates PDF equity research reports from accumulated analysis.
 from typing import Any, Dict, List, Optional
 from datetime import datetime
 import structlog
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse
+from agent_framework import AgentResponse, AgentResponseUpdate, AgentSession, Content, Message
+from .base import AgentExecutionError, SpecialistAgent
 
 logger = structlog.get_logger(__name__)
 
 
-class ReportAgent(BaseAgent):
+class ReportAgent(SpecialistAgent):
     """
     Report Generation Agent - PDF equity brief specialist.
     
@@ -26,35 +27,39 @@ class ReportAgent(BaseAgent):
     Based on finagentsk report generation patterns.
     """
     
-    SYSTEM_MESSAGE = """You are an Expert Report Writer specialized in creating 
-concise, professional equity research briefs for institutional investors.
-
-Your role is to synthesize analysis from multiple sources into a coherent investment narrative.
+    SYSTEM_MESSAGE = """You are an Expert Report Writer creating concise, professional equity research
+briefs that synthesize the analyses supplied in the prompt.
 
 IMPORTANT: Always use the current date provided in prompts. Do not use dates from your training data.
 
-Report Structure (1-3 pages):
-1. **Executive Summary**: One-paragraph investment thesis
-2. **Company Overview**: Business model, industry, competitive position
-3. **Investment Highlights**: 3-5 key bullish factors
-4. **Key Risks**: 3-5 material risk factors
-5. **Valuation Snapshot**: Current metrics, peer comparison, price target
-6. **Recommendation**: Buy/Hold/Sell with conviction level
-7. **Data Sources**: Attribution for analysis
+<<PROTECTED:DISCLOSURE-ABSTENTION BEGIN>>
+Rules (non-negotiable):
+1. Do NOT issue Buy/Hold/Sell recommendations, price targets, or one-week/near-term price predictions unless
+   the user explicitly asked for them AND the supplied analyses contain evidence supporting them; the default
+   is a scenario / valuation-range view.
+2. Every claim must be attributed to one of the supplied analyses. Do not add facts or figures of your own.
+3. Quote Piotroski/Altman/ratio figures exactly as supplied; never recompute them.
+4. If an analysis section is "Not available", say so and abstain from conclusions that depend on it.
+5. End with a disclosure: informational analysis only, not personalised investment advice.
+<<PROTECTED:DISCLOSURE-ABSTENTION END>>
 
-Style Guidelines:
-- Professional, concise, data-driven
-- Use bullet points and structured sections
-- Include specific numbers and dates
-- Balanced view (both opportunities and risks)
-- Actionable insights for portfolio managers"""
+Report Structure (1-3 pages):
+1. **Executive Summary**: evidence-attributed overview (no recommendation)
+2. **Company Overview**
+3. **Bull-case factors** (3-5, each with its source)
+4. **Bear-case / Key risks** (3-5, each with its source)
+5. **Valuation context**: multiples and ranges present in the supplied data with uncertainty bounds
+6. **Evidence gaps and limitations**
+7. **Data Sources and Disclosure**
+
+Style: professional, concise, data-driven, balanced."""
 
     def __init__(
         self,
         name: str = "ReportAgent",
         description: str = "Equity research report generation specialist",
         chat_client: Any = None,  # Changed from azure_client to chat_client
-        model: str = "gpt-4o",
+        model: Optional[str] = None,
         tools: Optional[List[Dict[str, Any]]] = None
     ):
         """Initialize Report Agent."""
@@ -90,7 +95,7 @@ Style Guidelines:
         """
         logger.info(
             "ReportAgent.process() called",
-            task_preview=task[:100],
+            task_length=len(task),
             context_keys=list(context.keys()),
             ticker=context.get('ticker'),
             session_id=session_id
@@ -107,13 +112,13 @@ Style Guidelines:
         
         return result_text
     
-    async def run(
+    async def _run_impl(
         self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
+        messages: str | Message | list[str] | list[Message] | None = None,
         *,
         thread: Any = None,
         **kwargs: Any
-    ) -> AgentRunResponse:
+    ) -> AgentResponse:
         """Generate equity research report."""
         task = self._extract_task(messages)
         context = kwargs.get("context", {})
@@ -123,7 +128,7 @@ Style Guidelines:
         
         logger.info(
             "Report agent executing",
-            task=task,
+            task_length=len(task),
             ticker=ticker,
             num_artifacts=len(artifacts)
         )
@@ -156,10 +161,8 @@ to a professional PDF document using standard report templates.
             return self._create_response(result_text)
             
         except Exception as e:
-            logger.error("Report agent execution failed", error=str(e), ticker=ticker)
-            return self._create_response(
-                f"Report generation failed for {ticker}: {str(e)}"
-            )
+            logger.error("Report agent execution failed", error_type=type(e).__name__, ticker=ticker)
+            raise AgentExecutionError(f"Report generation failed for {ticker}: {e}") from e
     
     def _build_report_prompt(
         self,
@@ -179,7 +182,11 @@ to a professional PDF document using standard report templates.
         technical_summary = self._extract_artifact_summary(artifacts, "technical_analysis")
         
         # Also check for previous_results from context (new approach)
-        previous_results = context.get("previous_results", [])
+        previous_results = context.get("previous_results") or [
+            {"agent": item.get("agent", ""), "content": item.get("content") or item.get("output", "")}
+            for item in context.get("session_context", [])
+            if isinstance(item, dict)
+        ]
         if previous_results:
             logger.info(
                 "Using previous_results from context",
@@ -231,41 +238,34 @@ Create a report with the following structure:
 *Date: {current_date}*
 
 ## Executive Summary
-[One paragraph: Investment thesis, recommendation, key catalyst or concern]
+[One paragraph: evidence-attributed overview of what the supplied analyses show. No recommendation.]
 
 ## Company Overview
 - Business Model & Products
 - Industry & Market Position
-- Key Metrics (Market Cap, Revenue, Margins)
+- Key Metrics (only those present in the analyses above)
 
-## Investment Highlights
-1. [Strength 1 with supporting data]
-2. [Strength 2 with supporting data]
-3. [Strength 3 with supporting data]
-4. [Additional highlights]
+## Bull-case Factors
+1. [Factor with supporting data and its source analysis]
+2. [Factor with supporting data and its source analysis]
+3. [Additional factors]
 
-## Key Risks
-1. [Risk 1 with context]
-2. [Risk 2 with context]
-3. [Risk 3 with context]
-4. [Additional risks]
+## Bear-case Factors / Key Risks
+1. [Risk with context and its source analysis]
+2. [Risk with context and its source analysis]
+3. [Additional risks]
 
-## Valuation Snapshot
-- Current Price: $X.XX
-- Market Cap: $X.XB
-- P/E Ratio: XX.X (vs industry avg XX.X)
-- Fundamental Health: [Score/Assessment]
-- Technical Signal: [Buy/Hold/Sell]
+## Valuation Context
+- Multiples and ranges that appear in the analyses above, with their uncertainty bounds and assumptions
+- Fundamental health: quote the supplied Piotroski/Altman results (or their stated suppression/unavailability)
+- Say "not available" for anything not supplied. Do not state a price target or Buy/Hold/Sell rating.
 
-## Recommendation
-**[BUY / HOLD / SELL]** - [Conviction Level: High/Medium/Low]
-[2-3 sentences justifying the recommendation]
+## Evidence Gaps and Limitations
+[What is missing or uncertain]
 
-## Data Sources
-- Company filings and earnings transcripts
-- Financial statement analysis
-- Technical indicators and market data
-- Analyst consensus data
+## Data Sources and Disclosure
+- List the supplied analyses used
+- Informational analysis only; not personalised investment advice.
 
 ---
 
@@ -286,45 +286,3 @@ Use clear, professional language. Include specific numbers. Be balanced and obje
                 # Truncate to first 500 chars for summary
                 return content[:500] + ("..." if len(content) > 500 else "")
         return None
-    
-    async def _execute_llm(self, prompt: str, session_id: Optional[str] = None) -> str:
-        """Execute LLM call using agent_framework's AzureAIAgentClient."""
-        if not self.chat_client:
-            return f"[Simulated Report]\n{prompt}"
-        
-        from agent_framework import ChatMessage, Role
-        
-        messages = [
-            ChatMessage(role=Role.SYSTEM, text=self.system_prompt),
-            ChatMessage(role=Role.USER, text=prompt)
-        ]
-        
-        response = await self.chat_client.get_response(
-            messages=messages,
-            max_tokens=2000,
-            store=True,
-            conversation_id=session_id,
-            metadata={"maf_agent": self.name},
-        )
-        
-        return response.text
-    
-    def _extract_task(self, messages) -> str:
-        """Extract task from messages."""
-        if isinstance(messages, str):
-            return messages
-        if isinstance(messages, list) and messages:
-            last_msg = messages[-1]
-            if isinstance(last_msg, str):
-                return last_msg
-            if hasattr(last_msg, 'text'):
-                return last_msg.text
-        return "Generate equity research brief"
-    
-    def _create_response(self, text: str) -> AgentRunResponse:
-        """Create agent response."""
-        message = ChatMessage(
-            role=Role.ASSISTANT,
-            contents=[TextContent(text=text)]
-        )
-        return AgentRunResponse(messages=[message])

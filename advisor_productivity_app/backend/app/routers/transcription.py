@@ -1,658 +1,668 @@
-"""
-WebSocket Router for Real-time Speech Transcription
+"""Live transcription endpoints (P02-T04): Azure AI Speech -> managed PII redaction -> redacted text only.
 
-Handles WebSocket connections for streaming audio from the frontend
-and returning real-time transcription results.
+Pipeline of one live capture::
+
+    browser PCM audio -> Speech push stream (Entra token credential, audio logging OFF)
+        -> SDK callback thread -> bounded in-memory queue (RAW text: never logged, stored, returned or forwarded)
+        -> managed Azure AI Language PII redaction -> ``RedactedSegment``
+        -> session state + WebSocket ``transcript_chunk`` + sentiment/entity analysis (redacted text only)
+
+* Capture needs (a) an authenticated principal (JWT, validated before the handshake is accepted), (b) an acknowledged
+  recording notice and (c) a **ready** managed PII service; otherwise the connection is denied with an explicit,
+  content-free reason before any audio is captured.
+* A segment that cannot be redacted is **quarantined**: dropped, counted, announced with a ``pii_quarantine`` event and
+  never forwarded. Repeated failures halt the capture (fail closed).
+* Everything is bound to the authenticated owner. A session id that belongs to someone else is refused (1008 / 403).
+* Nothing here logs transcript text; logs carry session ids, counts and reason codes only.
 """
+
+from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-from typing import Dict, Any, Optional
-from datetime import datetime
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Set
+
 import structlog
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, Query, UploadFile, File, Form
-from azure.cognitiveservices.speech import (
-    SpeechRecognizer,
-    ResultReason,
-    CancellationReason,
-    audio
+from ..agents.speech_transcription_agent import RawSegment, SpeechServiceError, SpeechStream
+from ..auth import WS_POLICY_VIOLATION, require_user
+from ..errors import (
+    CapacityExceeded,
+    InvalidRequest,
+    SessionEnded,
+    SessionForbidden,
+    http_errors,
+    ws_error_event,
 )
-
-from app.infra.settings import get_settings, Settings
-from app.agents.speech_transcription_agent import SpeechTranscriptionAgent
-from app.models.task_models import TranscriptSegment, SpeakerType
+from ..models.ids import validate_session_id
+from ..privacy.redacted import REASON_SERVICE_ERROR, PiiRedactionDenied, RedactedSegment
+from ..runtime import ServiceUnavailable
+from ..services.orchestration_service import OrchestrationService, get_service, peek_service, set_service
 
 logger = structlog.get_logger(__name__)
 
-router = APIRouter(prefix="/transcription", tags=["transcription"])
+router = APIRouter(prefix="/transcription", tags=["transcription"], dependencies=[Depends(require_user)])
 
-# Global orchestration service instance (will be injected from main.py)
-orchestration_service = None
+WS_TRY_AGAIN_LATER = 1013
+WS_INTERNAL_ERROR = 1011
+WS_MESSAGE_TOO_BIG = 1009
+
+MAX_PENDING_SEGMENTS = 500  # raw segments waiting for redaction (older text is never kept beyond this)
+MAX_PENDING_ANALYSES = 8  # concurrent per-segment sentiment/entity analyses per capture
+MAX_AUDIO_FRAME_BYTES = 1_048_576  # one binary WebSocket frame
+UPLOAD_READ_BYTES = 65_536
+STOP_TIMEOUT_SECONDS = 15.0
+DRAIN_TIMEOUT_SECONDS = 20.0
+ANALYSIS_DRAIN_SECONDS = 30.0
+
+_STOP: Any = object()  # queue sentinel (the queue is otherwise raw segments only)
 
 
-def set_orchestration_service(service):
-    """Set the orchestration service instance (called from main.py)."""
-    global orchestration_service
-    orchestration_service = service
+def set_orchestration_service(service: Optional[OrchestrationService]) -> None:
+    """Compatibility hook: the service lives in the shared holder used by every router."""
+    set_service(service)
+
+
+# ---------------------------------------------------------------------------------------------------- helpers
+def _clean_session_id(session_id: Any) -> str:
+    try:
+        return validate_session_id(session_id)
+    except (ValueError, TypeError):
+        raise InvalidRequest("invalid_session_id") from None
+
+
+def _public_segments(segments: Sequence[RedactedSegment]) -> List[Dict[str, Any]]:
+    """Public (redacted) segment dicts; ``*_seconds`` aliases keep the previous REST field names."""
+    public: List[Dict[str, Any]] = []
+    for segment in segments:
+        item = segment.to_public_dict()
+        item["start_time_seconds"] = item.get("start_time")
+        item["end_time_seconds"] = item.get("end_time")
+        public.append(item)
+    return public
+
+
+def _total_duration(public_segments: Sequence[Dict[str, Any]]) -> float:
+    ends = [item["end_time"] for item in public_segments if isinstance(item.get("end_time"), (int, float))]
+    return float(max(ends)) if ends else 0.0
+
+
+def _chunk_event(segment: RedactedSegment) -> Dict[str, Any]:
+    """The WebSocket ``transcript_chunk`` event (same keys as before, ``text`` is the REDACTED text)."""
+    public = segment.to_public_dict()
+    return {
+        "type": "transcript_chunk",
+        "text": public["text"],
+        "timestamp": public["timestamp"],
+        "speaker": public["speaker"],
+        "is_final": True,
+        "confidence": public["confidence"],
+        "start_time": public["start_time"],
+        "end_time": public["end_time"],
+        "segment_id": public["segment_id"],
+        "redaction": public["redaction"],
+    }
+
+
+# ---------------------------------------------------------------------------------------------------- capture
+@dataclass
+class _Capture:
+    """One live capture. Mutated on the event loop only (SDK threads hand off through ``call_soon_threadsafe``)."""
+
+    session_id: str
+    owner: str
+    websocket: Optional[WebSocket]
+    loop: asyncio.AbstractEventLoop
+    stream: Optional[SpeechStream] = None
+    queue: "asyncio.Queue[Any]" = field(default_factory=asyncio.Queue)
+    consumer: Optional["asyncio.Task[None]"] = None
+    analyses: Set["asyncio.Task[None]"] = field(default_factory=set)
+    notices: Set["asyncio.Task[None]"] = field(default_factory=set)
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    teardown: Optional["asyncio.Future[None]"] = None
+    accepting: bool = True  # False once the recogniser has stopped: late callbacks are dropped
+    closing: bool = False  # True once teardown no longer accepts new background work
+    connected: bool = True
+    halted: Optional[str] = None
+    audio_bytes: int = 0
+    dropped: int = 0
+    skipped_analyses: int = 0
+    consecutive_failures: int = 0
 
 
 class TranscriptionWebSocketManager:
-    """Manages WebSocket connections for real-time transcription."""
-    
-    def __init__(self):
+    """Owns the live captures. The session registry (ownership, redacted segments) is the orchestration service."""
+
+    def __init__(self) -> None:
         self.active_connections: Dict[str, WebSocket] = {}
-        self.recognizers: Dict[str, SpeechRecognizer] = {}
-        self.audio_streams: Dict[str, audio.PushAudioInputStream] = {}
-        self.transcription_buffers: Dict[str, list] = {}
-        self.event_loops: Dict[str, asyncio.AbstractEventLoop] = {}
-    
-    async def connect(self, websocket: WebSocket, session_id: str, settings: Settings):
-        """Accept WebSocket connection and setup speech recognizer."""
+        self.session_owners: Dict[str, str] = {}
+        self.captures: Dict[str, _Capture] = {}
+
+    # ------------------------------------------------------------------------------------------ ownership
+    def claim_session(self, session_id: str, user_id: str) -> bool:
+        """Bind a live capture to its owner. ``False`` when another principal already holds the session."""
+        return self.session_owners.setdefault(session_id, user_id) == user_id
+
+    def assert_owner(self, session_id: str, user_id: str) -> None:
+        bound = self.session_owners.get(session_id)
+        if bound is not None and bound != user_id:
+            raise HTTPException(status_code=403, detail={"error": "session_forbidden"})
+
+    def release_claim(self, session_id: str, user_id: str) -> None:
+        if self.session_owners.get(session_id) == user_id:
+            self.session_owners.pop(session_id, None)
+
+    # ------------------------------------------------------------------------------------------ lifecycle
+    async def connect(
+        self,
+        websocket: WebSocket,
+        session_id: str,
+        owner: str,
+        *,
+        recording_notice_acknowledged: bool,
+    ) -> _Capture:
+        """Start Speech capture for an accepted WebSocket (after every gate has passed)."""
+        service = peek_service()
+        if service is None:
+            raise ServiceUnavailable("service", "not_ready")
+        runtime = service.runtime
+        agent = runtime.speech  # SpeechNotConfigured when the endpoint/credential/SDK is missing
+        previous = self.captures.get(session_id)
+        if previous is not None and previous.websocket is not websocket:
+            # A reconnect replaces the stale capture of the same session (and closes its idle socket).
+            await self.disconnect(session_id, capture=previous)
+            if previous.websocket is not None:
+                with contextlib.suppress(Exception):
+                    await previous.websocket.close(code=1000, reason="Superseded by a newer connection")
+
+        capture = _Capture(
+            session_id=session_id, owner=owner, websocket=websocket, loop=asyncio.get_running_loop()
+        )
+        stream = agent.create_continuous_recognizer(recording_notice_acknowledged=recording_notice_acknowledged)
+        capture.stream = stream
+        on_segment, on_error = self._callbacks(capture)
+        agent.attach_handlers(stream, on_segment=on_segment, on_error=on_error)
+        capture.consumer = asyncio.create_task(self._consume(capture, service))
+        self.captures[session_id] = capture
+        self.active_connections[session_id] = websocket
         try:
-            await websocket.accept()
-            
-            self.active_connections[session_id] = websocket
-            self.event_loops[session_id] = asyncio.get_running_loop()  # Store the event loop
-            self.transcription_buffers[session_id] = []
-            
-            logger.info("websocket_accepted", session_id=session_id)
-            
-            # **CREATE SESSION IN ORCHESTRATION SERVICE**
-            global orchestration_service
-            if orchestration_service:
-                try:
-                    await orchestration_service.create_session(
-                        session_id=session_id,
-                        workflow_type="real_time_advisor_session"
-                    )
-                    await orchestration_service.start_session(session_id)
-                    logger.info("✓ Session created in OrchestrationService", session_id=session_id)
-                except Exception as e:
-                    logger.error("Failed to create session in orchestration", session_id=session_id, error=str(e))
-            
-            # Create speech transcription agent
-            agent = SpeechTranscriptionAgent(settings)
-            
-            # Setup audio stream with exact format from Microsoft documentation
-            # AudioStreamFormat(samples_per_second, bits_per_sample, channels)
-            # Must be: 16kHz, 16-bit, mono (1 channel)
-            audio_format = audio.AudioStreamFormat(
-                samples_per_second=16000,
-                bits_per_sample=16,
-                channels=1
-            )
-            
-            # Create push stream with the format
-            push_stream = audio.PushAudioInputStream(stream_format=audio_format)
-            self.audio_streams[session_id] = push_stream
-            
-            # Create audio config from the stream
-            audio_config = audio.AudioConfig(stream=push_stream)
-            
-            # Create recognizer with speech config and audio config
-            recognizer = SpeechRecognizer(
-                speech_config=agent.speech_config,
-                audio_config=audio_config
-            )
-            
-            self.recognizers[session_id] = recognizer
-            
-            # Setup event handlers following Microsoft documentation pattern
-            # Use lambda functions to match the sample code pattern
-            recognizer.recognizing.connect(
-                lambda evt: print(f"[TRANSCRIPTION] RECOGNIZING: {evt.result.text}") or
-                           logger.info("RECOGNIZING", 
-                                       session_id=session_id, 
-                                       text=evt.result.text) 
-                if evt.result.reason == ResultReason.RecognizingSpeech and len(evt.result.text) > 0
-                else None
-            )
-            
-            recognizer.recognized.connect(
-                lambda evt: self._handle_recognized(session_id, evt, agent)
-                if evt.result.reason == ResultReason.RecognizedSpeech
-                else logger.warning("NOMATCH", session_id=session_id)
-                if evt.result.reason == ResultReason.NoMatch
-                else None
-            )
-            
-            recognizer.canceled.connect(
-                lambda evt: self._handle_canceled(session_id, evt)
-            )
-            
-            recognizer.session_stopped.connect(
-                lambda evt: logger.info("SESSION_STOPPED", session_id=session_id)
-            )
-            
-            recognizer.session_started.connect(
-                lambda evt: print(f"[TRANSCRIPTION] SESSION STARTED for session {session_id}") or
-                           logger.info("SESSION_STARTED", 
-                                       session_id=session_id,
-                                       message="Azure Speech SDK session is ACTIVE and listening")
-            )
-            
-            # Start continuous recognition (async method)
-            # Following Microsoft docs: speech_recognizer.start_continuous_recognition_async()
-            recognizer.start_continuous_recognition_async()
-            
-            print(f"[TRANSCRIPTION] Started continuous recognition for session {session_id}")
-            logger.info("continuous_recognition_started", 
-                       session_id=session_id,
-                       audio_format="16kHz_mono_16bit_PCM",
-                       message="Azure Speech SDK recognizer is now listening for audio")
-            
-        except Exception as e:
-            logger.error("failed_to_setup_websocket", 
-                       session_id=session_id, 
-                       error=str(e),
-                       exc_info=True)
-            # Send error to client if websocket is connected
-            if session_id in self.active_connections:
-                try:
-                    await websocket.send_json({
-                        "type": "error",
-                        "message": "Failed to setup transcription",
-                        "error": str(e)
-                    })
-                except:
-                    pass
+            await asyncio.to_thread(stream.start)
+        except asyncio.CancelledError:
+            await self.disconnect(session_id, capture=capture)
             raise
-    
-    def disconnect(self, session_id: str):
-        """Disconnect and cleanup resources."""
-        # Stop recognition
-        if session_id in self.recognizers:
+        except Exception as exc:  # noqa: BLE001 - reported as a content-free code
+            logger.error("transcription.start_failed", session_id=session_id, error_type=type(exc).__name__)
+            await self.disconnect(session_id, capture=capture)
+            raise SpeechServiceError("speech_start_failed") from None
+        logger.info("transcription.capture_started", session_id=session_id)
+        return capture
+
+    async def disconnect(
+        self, session_id: str, owner: Optional[str] = None, *, capture: Optional[_Capture] = None
+    ) -> None:
+        """Stop and clean up a capture (idempotent). ``capture`` pins the exact capture a handler started."""
+        current = self.captures.get(session_id)
+        target = capture or current
+        if target is None:
+            if owner is not None:
+                self.release_claim(session_id, owner)
+            return
+        if owner is not None and target.owner != owner:
+            return
+        if current is target:
+            self.captures.pop(session_id, None)
+            self.active_connections.pop(session_id, None)
+            self.release_claim(session_id, target.owner)
+        await self._teardown(target)
+
+    async def shutdown(self) -> None:
+        """Stop every live capture (service shutdown); each socket is closed with 1001 (going away)."""
+        for session_id in list(self.captures):
+            capture = self.captures.get(session_id)
+            if capture is None:
+                continue
+            with contextlib.suppress(Exception):
+                await self.disconnect(session_id, capture=capture)
+            if capture.websocket is not None:
+                with contextlib.suppress(Exception):
+                    await capture.websocket.close(code=1001, reason="Service shutting down")
+
+    async def _teardown(self, capture: _Capture) -> None:
+        if capture.teardown is None:
+            capture.teardown = asyncio.ensure_future(self._do_teardown(capture))
+        await asyncio.shield(capture.teardown)
+
+    async def _do_teardown(self, capture: _Capture) -> None:
+        stream = capture.stream
+        if stream is not None:
             try:
-                # Use async method following Microsoft docs
-                self.recognizers[session_id].stop_continuous_recognition_async()
-            except Exception as e:
-                logger.warning("Error stopping recognition", error=str(e))
-            del self.recognizers[session_id]
-        
-        # Close audio stream
-        if session_id in self.audio_streams:
-            try:
-                self.audio_streams[session_id].close()
-            except Exception as e:
-                logger.warning("Error closing audio stream", error=str(e))
-            del self.audio_streams[session_id]
-        
-        # Remove connection
-        if session_id in self.active_connections:
-            del self.active_connections[session_id]
-        
-        # Remove event loop reference
-        if session_id in self.event_loops:
-            del self.event_loops[session_id]
-        
-        # Clear buffer
-        if session_id in self.transcription_buffers:
-            del self.transcription_buffers[session_id]
-        
-        logger.info("WebSocket transcription session ended", session_id=session_id)
-    
-    async def push_audio_data(self, session_id: str, audio_data: bytes):
-        """Push audio data to the recognition stream."""
-        if session_id in self.audio_streams:
-            try:
-                print(f"[TRANSCRIPTION] Pushing {len(audio_data)} bytes to session {session_id}")
-                logger.info("pushing_audio_to_stream", 
-                          session_id=session_id, 
-                          audio_size=len(audio_data))
-                
-                # Write raw PCM data to the push stream
-                # The audio data should already be in raw PCM format (16-bit, 16kHz, mono)
-                self.audio_streams[session_id].write(audio_data)
-                logger.debug("audio_pushed_successfully", session_id=session_id)
-            except Exception as e:
-                logger.error("Failed to write audio data", 
-                           session_id=session_id, 
-                           error=str(e),
-                           exc_info=True)
+                # Stopping flushes the last recognised utterance; those callbacks are still accepted (accepting=True)
+                await asyncio.wait_for(asyncio.to_thread(stream.stop), timeout=STOP_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
                 raise
-        else:
-            logger.warning("no_audio_stream_for_session", session_id=session_id)
-    
-    def _handle_recognized(self, session_id: str, evt, agent):
-        """Synchronously handle recognized speech event."""
-        print(f"[TRANSCRIPTION] RECOGNIZED: {evt.result.text}")
-        logger.info("RECOGNIZED", 
-                   session_id=session_id, 
-                   text=evt.result.text,
-                   offset=evt.result.offset,
-                   duration=evt.result.duration)
-        
-        # Create segment
-        segment = {
-            "text": evt.result.text,
-            "confidence": self._extract_confidence(evt.result),
-            "start_time_seconds": evt.result.offset / 10000000,
-            "end_time_seconds": (evt.result.offset + evt.result.duration) / 10000000,
-            "speaker": agent.identify_speaker(evt.result.text),
-            "timestamp": datetime.utcnow().isoformat(),
-            "is_final": True
-        }
-        
-        # Store in buffer
-        self.transcription_buffers[session_id].append(segment)
-        
-        # Send via WebSocket synchronously
-        if session_id in self.active_connections and session_id in self.event_loops:
-            websocket = self.active_connections[session_id]
-            loop = self.event_loops[session_id]
-            print(f"[TRANSCRIPTION] Sending to WebSocket: {segment['text'][:50]}...")
-            
-            # Schedule the coroutine on the stored event loop
-            future = asyncio.run_coroutine_threadsafe(
-                websocket.send_json({
-                    "type": "transcript_chunk",
-                    "text": segment["text"],
-                    "timestamp": segment["timestamp"],
-                    "speaker": segment["speaker"],
-                    "is_final": segment["is_final"],
-                    "confidence": segment.get("confidence", 0.0),
-                    "start_time": segment["start_time_seconds"],
-                    "end_time": segment["end_time_seconds"]
-                }),
-                loop
-            )
-            
-            # Wait for completion and check for errors
+            except Exception as exc:  # noqa: BLE001 - includes the timeout
+                logger.warning("transcription.stop_failed", session_id=capture.session_id, error_type=type(exc).__name__)
+        capture.accepting = False
+        consumer = capture.consumer
+        if consumer is not None and not consumer.done():
+            capture.queue.put_nowait(_STOP)
             try:
-                future.result(timeout=1.0)  # Wait up to 1 second
-                print(f"[TRANSCRIPTION] ✓ Sent transcript_chunk to WebSocket")
-                logger.info("sent_transcript_chunk", session_id=session_id, text=segment["text"])
-                
-                # Trigger downstream agents (sentiment, entity/PII analysis) asynchronously
-                if session_id in self.event_loops:
-                    loop = self.event_loops[session_id]
-                    asyncio.run_coroutine_threadsafe(
-                        self._trigger_downstream_agents(session_id, segment),
-                        loop
-                    )
-                
-            except Exception as e:
-                print(f"[TRANSCRIPTION] ✗ Error sending to WebSocket: {e}")
-                logger.error("websocket_send_error", session_id=session_id, error=str(e))
-        else:
-            print(f"[TRANSCRIPTION] ERROR: No WebSocket connection for session {session_id}")
-    
-    async def _trigger_downstream_agents(self, session_id: str, segment: Dict[str, Any]):
-        """
-        Trigger MAF Concurrent Pattern for sentiment, entity, and recommendation analysis.
-        
-        Uses OrchestrationService which orchestrates parallel agent execution.
-        """
+                # Everything already recognised is still redacted/recorded; only a stuck consumer is cancelled.
+                await asyncio.wait_for(asyncio.shield(consumer), timeout=DRAIN_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - drain timed out: drop what is left
+                consumer.cancel()
+        running = [task for task in capture.analyses if not task.done()]
+        if running:  # let the last segments' analysis land in session state before cleaning up
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.gather(*running, return_exceptions=True), timeout=ANALYSIS_DRAIN_SECONDS)
+        capture.closing = True
+        pending: List["asyncio.Future[Any]"] = [
+            task for task in (consumer, *capture.analyses, *capture.notices) if task is not None
+        ]
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        while not capture.queue.empty():  # raw text never outlives the capture
+            capture.queue.get_nowait()
+        capture.stream = None
+        capture.connected = False
+        logger.info("transcription.capture_stopped", session_id=capture.session_id, dropped=capture.dropped)
+
+    # ------------------------------------------------------------------------------------------ SDK hand-off
+    def _callbacks(self, capture: _Capture):
+        """SDK-thread callbacks: they only hand off to the event loop (never block, never log text)."""
+        loop = capture.loop
+
+        def on_segment(raw: RawSegment) -> None:
+            with contextlib.suppress(RuntimeError):  # event loop closed while shutting down
+                loop.call_soon_threadsafe(self._enqueue, capture, raw)
+
+        def on_error(code: str) -> None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._schedule_recognition_error, capture, str(code)[:64])
+
+        return on_segment, on_error
+
+    def _enqueue(self, capture: _Capture, raw: RawSegment) -> None:
+        if not capture.accepting:
+            return
+        if capture.queue.qsize() >= MAX_PENDING_SEGMENTS:
+            capture.dropped += 1
+            self._spawn(capture.notices, capture, self._announce_quarantine(capture, "backlog"))
+            return
+        capture.queue.put_nowait(raw)
+
+    def _schedule_recognition_error(self, capture: _Capture, code: str) -> None:
+        event = {"type": "error", "message": "Recognition error", "error": code}
+        self._spawn(capture.notices, capture, self._send(capture, event))
+
+    @staticmethod
+    def _spawn(bucket: Set["asyncio.Task[None]"], capture: _Capture, coro: Any) -> Optional["asyncio.Task[None]"]:
+        if capture.closing:
+            coro.close()
+            return None
+        task = asyncio.ensure_future(coro)
+        bucket.add(task)
+        task.add_done_callback(bucket.discard)
+        return task
+
+    # ------------------------------------------------------------------------------------------ sending
+    async def _send(self, capture: _Capture, event: Dict[str, Any]) -> bool:
+        websocket = capture.websocket
+        if websocket is None or not capture.connected:
+            return False
         try:
-            global orchestration_service
-            
-            if not orchestration_service:
-                logger.debug("orchestration_service_not_available", session_id=session_id)
+            async with capture.send_lock:
+                await websocket.send_json(event)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the client went away
+            capture.connected = False
+            logger.info("transcription.ws_send_failed", session_id=capture.session_id, error_type=type(exc).__name__)
+            return False
+
+    async def send_event(self, session_id: str, event: Dict[str, Any]) -> bool:
+        capture = self.captures.get(session_id)
+        return False if capture is None else await self._send(capture, event)
+
+    # ------------------------------------------------------------------------------------------ pipeline
+    async def _consume(self, capture: _Capture, service: OrchestrationService) -> None:
+        """Single consumer: raw segments are redacted strictly in arrival order, one at a time."""
+        while True:
+            raw = await capture.queue.get()
+            if raw is _STOP:
                 return
-            
-            text = segment.get("text", "")
-            speaker = segment.get("speaker", "unknown")
-            
-            logger.info(
-                "Triggering MAF Concurrent Pattern",
-                session_id=session_id,
-                text_preview=text[:50]
-            )
-            
-            # Use orchestration service to process transcript chunk
-            # This triggers MAF execute_concurrent() with sentiment, entity_pii, and recommendations agents
-            result = await orchestration_service.process_transcript_chunk(
-                session_id=session_id,
-                text=text,
-                speaker=speaker,
-                is_final=True
-            )
-            
-            logger.info(
-                "MAF Concurrent Pattern completed",
-                session_id=session_id,
-                sentiment_updated=result.get("sentiment_updated"),
-                entities_updated=result.get("entities_updated"),
-                recommendations_updated=result.get("recommendations_updated"),
-                agents_executed=result.get("agents_executed", [])
-            )
-            
-            # Get session data to send updates via WebSockets
-            session_data = orchestration_service.get_session(session_id)
-            logger.info(
-                "Attempting to send WebSocket updates",
-                session_id=session_id,
-                has_session_data=session_data is not None
-            )
-            if not session_data:
-                logger.warning("No session data found for WebSocket broadcast", session_id=session_id)
+            try:
+                await self._process(capture, service, raw)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a bad segment never stops the capture
+                logger.error("transcription.segment_failed", session_id=capture.session_id, error_type=type(exc).__name__)
+            finally:
+                raw = None  # drop the raw text reference as soon as possible
+            if capture.halted:
                 return
-            
-            # Send updates to respective WebSocket connections
-            # Import WebSocket managers
-            from app.routers.sentiment import sentiment_ws_manager
-            from app.api.entity_pii import ws_manager as entity_ws_manager
-            from app.routers.recommendations import recommendation_ws_manager
-            
-            # Debug logging
-            logger.info(
-                "Checking WebSocket connections",
-                session_id=session_id,
-                sentiment_active=session_id in sentiment_ws_manager.active_connections if sentiment_ws_manager else False,
-                entity_active=session_id in entity_ws_manager.active_connections if entity_ws_manager else False,
-                recommendations_active=session_id in recommendation_ws_manager.active_connections if recommendation_ws_manager else False
-            )
-            
-            # Send sentiment update if available
-            if sentiment_ws_manager and session_id in sentiment_ws_manager.active_connections:
-                sentiment_data = session_data["data"].get("sentiment")
-                if sentiment_data:
-                    await sentiment_ws_manager.send_sentiment_update(session_id, sentiment_data)
-                    logger.info("✓ Sent sentiment update via WebSocket", session_id=session_id)
-                else:
-                    logger.warning("Sentiment data is None/empty", session_id=session_id)
-            else:
-                logger.warning(
-                    "Sentiment WebSocket not connected",
-                    session_id=session_id,
-                    has_manager=sentiment_ws_manager is not None
-                )
-            
-            # Send entity/PII update if available
-            if entity_ws_manager and session_id in entity_ws_manager.active_connections:
-                entity_data = session_data["data"].get("entities")
-                if entity_data:
-                    await entity_ws_manager.send_entity_update(session_id, entity_data)
-                    logger.info("✓ Sent entity/PII update via WebSocket", session_id=session_id)
-            
-            # Send recommendations update if available
-            if recommendation_ws_manager and session_id in recommendation_ws_manager.active_connections:
-                recommendations_data = session_data["data"].get("recommendations")
-                if recommendations_data:
-                    await recommendation_ws_manager.send_recommendations(session_id, recommendations_data)
-                    logger.info("✓ Sent recommendations update via WebSocket", session_id=session_id)
-                else:
-                    logger.warning("Recommendations data is None/empty", session_id=session_id)
-            else:
-                logger.warning(
-                    "Recommendations WebSocket not connected",
-                    session_id=session_id,
-                    has_manager=recommendation_ws_manager is not None
-                )
-                    
-        except ImportError as e:
-            # WebSocket managers not yet initialized, skip
-            logger.warning("websocket_managers_not_available", session_id=session_id, error=str(e), exc_info=True)
-        except Exception as e:
-            logger.error("concurrent_pattern_error", session_id=session_id, error=str(e), exc_info=True)
-            logger.error("trigger_downstream_agents_error", 
-                        session_id=session_id, 
-                        error=str(e))
-    
-    def _handle_canceled(self, session_id: str, evt):
-        """Synchronously handle canceled event."""
-        from azure.cognitiveservices.speech import CancellationDetails
-        
-        cancellation_details = evt.cancellation_details if hasattr(evt, 'cancellation_details') else None
-        
-        logger.error("CANCELED", 
-                    session_id=session_id, 
-                    reason=evt.reason,
-                    error_code=cancellation_details.error_code if cancellation_details else None,
-                    error_details=cancellation_details.error_details if cancellation_details else None)
-        
-        if evt.reason == CancellationReason.Error and session_id in self.active_connections:
-            websocket = self.active_connections[session_id]
-            error_msg = cancellation_details.error_details if cancellation_details else str(evt.reason)
-            
-            import asyncio
-            loop = asyncio.get_event_loop()
-            asyncio.run_coroutine_threadsafe(
-                websocket.send_json({
-                    "type": "error",
-                    "message": "Recognition error",
-                    "error": error_msg
-                }),
-                loop
-            )
-    
-    async def _send_interim_result(self, session_id: str, text: str):
-        """Send interim transcription result."""
-        if session_id in self.active_connections:
-            try:
-                message = {
-                    "type": "interim",
-                    "text": text,
-                    "timestamp": datetime.utcnow().isoformat()
-                }
-                await self.active_connections[session_id].send_json(message)
-            except Exception as e:
-                logger.error("Failed to send interim result", error=str(e))
-    
-    async def _send_final_result(self, session_id: str, segment: Dict[str, Any]):
-        """Send final transcription result."""
-        if session_id in self.active_connections:
-            try:
-                message = {
-                    "type": "transcript_chunk",
-                    "text": segment.get("text", ""),
-                    "timestamp": segment.get("timestamp"),
-                    "speaker": segment.get("speaker", "Unknown"),
-                    "is_final": True,
-                    "confidence": segment.get("confidence", 0.0)
-                }
-                await self.active_connections[session_id].send_json(message)
-                logger.info("sent_transcript_chunk", session_id=session_id, text=segment.get("text"))
-            except Exception as e:
-                logger.error("Failed to send final result", error=str(e))
-    
-    async def _send_error(self, session_id: str, error_details: str):
-        """Send error message."""
-        if session_id in self.active_connections:
-            try:
-                message = {
-                    "type": "error",
-                    "error": error_details,
-                    "timestamp": datetime.utcnow().isoformat()
-                }
-                await self.active_connections[session_id].send_json(message)
-            except Exception as e:
-                logger.error("Failed to send error message", error=str(e))
-    
-    def _extract_confidence(self, result) -> float:
-        """Extract confidence score from recognition result."""
+
+    async def _process(self, capture: _Capture, service: OrchestrationService, raw: RawSegment) -> None:
+        runtime = service.runtime
         try:
-            from azure.cognitiveservices.speech import PropertyId
-            
-            if hasattr(result, 'properties'):
-                json_result = result.properties.get(PropertyId.SpeechServiceResponse_JsonResult)
-                if json_result:
-                    data = json.loads(json_result)
-                    if 'NBest' in data and len(data['NBest']) > 0:
-                        return data['NBest'][0].get('Confidence', 0.0)
-            return 0.95
-        except Exception:
-            return 0.95
-    
-    def get_session_transcript(self, session_id: str) -> list:
-        """Get accumulated transcript for a session."""
-        return self.transcription_buffers.get(session_id, [])
+            (segment,) = await runtime.pii.redact_segments([raw.for_redaction()])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - PiiRedactionDenied or anything else: quarantine, never pass raw on
+            reason = exc.reason if isinstance(exc, PiiRedactionDenied) else REASON_SERVICE_ERROR
+            logger.warning(
+                "transcription.segment_quarantined",
+                session_id=capture.session_id,
+                reason=reason,
+                error_type=type(exc).__name__,
+            )
+            await self._quarantine(capture, service, reason)
+            return
+        capture.consecutive_failures = 0
+        try:
+            await service.ingest_segment(capture.owner, capture.session_id, segment)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - capacity / ended session: tell the client, keep nothing
+            if isinstance(exc, (CapacityExceeded, SessionEnded)):
+                await self._halt(capture, exc.code, exc.reason)
+            else:
+                await self._send(capture, ws_error_event(exc, log_event="transcription.ingest_failed"))
+            return
+        await self._send(capture, _chunk_event(segment))
+        self._schedule_analysis(capture, service, segment)
+
+    async def _quarantine(self, capture: _Capture, service: OrchestrationService, reason: str) -> None:
+        count = await service.record_quarantine(capture.owner, capture.session_id)
+        capture.consecutive_failures += 1
+        await self._send(
+            capture, {"type": "pii_quarantine", "reason": reason, "quarantined_segments": count, "quarantined": True}
+        )
+        limit = int(service.runtime.settings.pii_max_consecutive_failures)
+        if capture.consecutive_failures >= limit:
+            await self._halt(capture, "pii_redaction_unavailable", reason, quarantined=True)
+
+    async def _announce_quarantine(self, capture: _Capture, reason: str) -> None:
+        service = peek_service()
+        count = 0
+        if service is not None:
+            count = await service.record_quarantine(capture.owner, capture.session_id)
+        await self._send(
+            capture, {"type": "pii_quarantine", "reason": reason, "quarantined_segments": count, "quarantined": True}
+        )
+
+    async def _halt(self, capture: _Capture, code: str, reason: Optional[str], *, quarantined: bool = False) -> None:
+        """Stop capturing (fail closed): announce, stop the recogniser and close the socket."""
+        if capture.halted:
+            return
+        capture.halted = code
+        capture.accepting = False
+        event: Dict[str, Any] = {"type": "error", "error": code, "message": "Transcription was stopped."}
+        if reason:
+            event["reason"] = reason
+        if quarantined:
+            event["quarantined"] = True
+        await self._send(capture, event)
+        stream = capture.stream
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.to_thread(stream.stop), timeout=STOP_TIMEOUT_SECONDS)
+        websocket = capture.websocket
+        if websocket is not None and capture.connected:
+            with contextlib.suppress(Exception):
+                await websocket.close(code=WS_TRY_AGAIN_LATER, reason="Transcription stopped")
+        logger.warning("transcription.capture_halted", session_id=capture.session_id, error=code, reason=reason)
+
+    def _schedule_analysis(self, capture: _Capture, service: OrchestrationService, segment: RedactedSegment) -> None:
+        if len(capture.analyses) >= MAX_PENDING_ANALYSES:
+            capture.skipped_analyses += 1
+            logger.debug("transcription.analysis_skipped", session_id=capture.session_id, reason="backlog")
+            return
+        self._spawn(capture.analyses, capture, self._analyse(capture, service, segment))
+
+    async def _analyse(self, capture: _Capture, service: OrchestrationService, segment: RedactedSegment) -> None:
+        try:
+            outcome = await service.analyze_segment(capture.owner, capture.session_id, segment)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("transcription.analysis_failed", session_id=capture.session_id, error_type=type(exc).__name__)
+            return
+        # Lazy imports: the broadcast managers live in the routers that own those sockets.
+        if outcome.get("sentiment") is not None:
+            from .sentiment import sentiment_ws_manager  # noqa: PLC0415
+
+            await sentiment_ws_manager.send_sentiment_update(capture.session_id, outcome["sentiment"])
+        if outcome.get("entity_update") is not None:
+            from ..api.entity_pii import ws_manager as entity_ws_manager  # noqa: PLC0415
+
+            await entity_ws_manager.send_entity_update(capture.session_id, outcome["entity_update"])
+
+    # ------------------------------------------------------------------------------------------ audio / reads
+    def push_audio_data(self, session_id: str, audio_data: bytes, owner: Optional[str] = None) -> bool:
+        """Push raw PCM into the live recogniser. ``False`` when there is no active capture for the caller."""
+        capture = self.captures.get(session_id)
+        if capture is None or not capture.accepting or capture.stream is None:
+            return False
+        if owner is not None and capture.owner != owner:
+            return False
+        limit = self._audio_limit()
+        if capture.audio_bytes + len(audio_data) > limit:
+            raise CapacityExceeded("audio_limit")
+        capture.stream.write(audio_data)
+        capture.audio_bytes += len(audio_data)
+        return True
+
+    @staticmethod
+    def _audio_limit() -> int:
+        service = peek_service()
+        configured = getattr(getattr(getattr(service, "runtime", None), "settings", None), "max_upload_size", None)
+        return int(configured) if configured else 524_288_000
+
+    def get_session_transcript(self, owner: str, session_id: str) -> List[Dict[str, Any]]:
+        service = peek_service()
+        if service is None:
+            return []
+        return _public_segments(service.segments(owner, session_id))
 
 
-# Global manager instance
 ws_manager = TranscriptionWebSocketManager()
 
 
+# ---------------------------------------------------------------------------------------------------- WebSocket
+async def _reject(websocket: WebSocket, code: int, reason: str) -> None:
+    with contextlib.suppress(Exception):
+        await websocket.close(code=code, reason=reason)
+
+
+async def _deny_after_accept(websocket: WebSocket, exc: BaseException, close_code: int) -> None:
+    """Explicit, content-free denial after the handshake (so the client can show *why*), then close."""
+    with contextlib.suppress(Exception):
+        await websocket.send_json(ws_error_event(exc, log_event="transcription.capture_denied"))
+    await _reject(websocket, close_code, "Transcription unavailable")
+
+
 @router.websocket("/ws/{session_id}")
-async def transcribe_websocket(
+async def transcription_websocket(
     websocket: WebSocket,
     session_id: str,
-    settings: Settings = Depends(get_settings)
-):
-    """
-    WebSocket endpoint for real-time speech transcription.
-    
-    Expected message format from client:
-    - Binary: Raw audio data (PCM 16-bit, 16kHz, mono)
-    - JSON: Control messages
-    
-    Response format:
-    - interim: { "type": "interim", "text": "...", "timestamp": "..." }
-    - final: { "type": "final", "segment": {...}, "timestamp": "..." }
-    - error: { "type": "error", "error": "...", "timestamp": "..." }
-    """
-    logger.info("WebSocket connection requested", session_id=session_id)
-    
+    recording_notice_acknowledged: bool = Query(False),
+    owner: str = Depends(require_user),
+) -> None:
+    """Live transcription. Binary frames = 16 kHz/16-bit mono PCM; text frames = JSON control messages."""
+    if recording_notice_acknowledged is not True:
+        await _reject(websocket, WS_POLICY_VIOLATION, "Recording notice must be acknowledged")
+        return
+    service = peek_service()
+    if service is None:
+        await _reject(websocket, WS_TRY_AGAIN_LATER, "Service not ready")
+        return
+    if not ws_manager.claim_session(session_id, owner):
+        await _reject(websocket, WS_POLICY_VIOLATION, "Session belongs to another user")
+        return
+
+    capture: Optional[_Capture] = None
     try:
-        # Accept connection and setup transcription
-        await ws_manager.connect(websocket, session_id, settings)
-        
-        # Listen for audio data
+        try:
+            state = service.ensure_session(owner, session_id)
+            if state.status == "ended":
+                raise SessionEnded()
+        except (SessionForbidden, InvalidRequest, SessionEnded):
+            await _reject(websocket, WS_POLICY_VIOLATION, "Session unavailable")
+            return
+        except CapacityExceeded:
+            await _reject(websocket, WS_TRY_AGAIN_LATER, "Too many active sessions")
+            return
+
+        await websocket.accept()
+        status = service.runtime.pii.status
+        if not status.ready:
+            # Explicit denial *before* any audio is captured: no managed PII redaction means no capture.
+            await _deny_after_accept(websocket, PiiRedactionDenied(status.reason or "service_not_configured"), WS_TRY_AGAIN_LATER)
+            return
+        try:
+            capture = await ws_manager.connect(
+                websocket, session_id, owner, recording_notice_acknowledged=recording_notice_acknowledged
+            )
+        except Exception as exc:  # noqa: BLE001 - SpeechNotConfigured / SpeechServiceError / RecordingNoticeRequired ...
+            await _deny_after_accept(websocket, exc, WS_INTERNAL_ERROR)
+            return
+        await ws_manager.send_event(
+            session_id, {"type": "capture_started", "session_id": session_id, "pii_redaction": status.to_dict()}
+        )
+
         while True:
-            # Receive message (can be binary audio or JSON control)
             message = await websocket.receive()
-            
-            if "bytes" in message:
-                # Binary audio data
-                audio_data = message["bytes"]
-                await ws_manager.push_audio_data(session_id, audio_data)
-                
-            elif "text" in message:
-                # JSON control message
+            if message.get("type") == "websocket.disconnect":
+                break
+            data = message.get("bytes")
+            if data is not None:
+                if len(data) > MAX_AUDIO_FRAME_BYTES:
+                    await _reject(websocket, WS_MESSAGE_TOO_BIG, "Audio frame too large")
+                    break
                 try:
-                    control = json.loads(message["text"])
-                    
-                    if control.get("type") == "stop":
-                        # Client requested stop
-                        logger.info("Client requested transcription stop", session_id=session_id)
-                        break
-                    
-                    elif control.get("type") == "get_transcript":
-                        # Send accumulated transcript
-                        transcript = ws_manager.get_session_transcript(session_id)
-                        await websocket.send_json({
-                            "type": "transcript",
-                            "segments": transcript,
-                            "count": len(transcript)
-                        })
-                    
-                except json.JSONDecodeError:
-                    logger.warning("Invalid JSON control message", session_id=session_id)
-            
-            else:
-                # Unknown message type
-                logger.warning("Unknown message type received", session_id=session_id)
-    
-    except WebSocketDisconnect:
-        logger.info("WebSocket disconnected", session_id=session_id)
-    
-    except Exception as e:
-        logger.error("WebSocket error", session_id=session_id, error=str(e), exc_info=True)
-    
+                    ws_manager.push_audio_data(session_id, data, owner)
+                except CapacityExceeded as exc:
+                    await ws_manager.send_event(session_id, ws_error_event(exc))
+                    break
+                continue
+            text = message.get("text")
+            if text is None:
+                continue
+            try:
+                control = json.loads(text)
+            except ValueError:
+                logger.warning("transcription.invalid_control_message", session_id=session_id, char_len=len(text))
+                await ws_manager.send_event(
+                    session_id, {"type": "error", "error": "invalid_message", "message": "Control messages must be JSON."}
+                )
+                continue
+            kind = control.get("type") if isinstance(control, dict) else None
+            if kind == "stop":
+                break
+            if kind == "get_transcript":
+                segments = ws_manager.get_session_transcript(owner, session_id)
+                await ws_manager.send_event(
+                    session_id, {"type": "transcript", "segments": segments, "count": len(segments)}
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - disconnects and unexpected failures: log the type only
+        logger.info("transcription.ws_closed", session_id=session_id, error_type=type(exc).__name__)
     finally:
-        # Cleanup
-        ws_manager.disconnect(session_id)
+        if capture is not None:
+            await ws_manager.disconnect(session_id, capture=capture)
+        else:
+            ws_manager.release_claim(session_id, owner)  # claim taken above, no capture started
 
 
+# ---------------------------------------------------------------------------------------------------- REST
 @router.post("/upload")
-async def upload_audio(
+async def upload_audio_chunk(
     audio: UploadFile = File(...),
     session_id: str = Form(...),
-    settings: Settings = Depends(get_settings)
-):
-    """
-    Upload audio chunk for transcription (non-WebSocket alternative).
-    
-    This endpoint accepts audio data via HTTP POST for clients that
-    prefer REST API over WebSocket streaming.
-    
-    Args:
-        audio: Audio file (WAV, MP3, etc.)
-        session_id: Session identifier
-        settings: Application settings
-        
-    Returns:
-        Transcription result
-    """
-    try:
-        # Read audio data
-        audio_data = await audio.read()
-        
-        logger.info("audio_upload_received", 
-                   session_id=session_id,
-                   audio_size=len(audio_data),
-                   filename=audio.filename)
-        
-        # If session has an active WebSocket with recognizer, push audio to it
-        if session_id in ws_manager.audio_streams:
-            # Push raw PCM audio data to the Azure Speech SDK stream
-            # The audio should already be in raw PCM format (16-bit, 16kHz, mono)
-            ws_manager.audio_streams[session_id].write(audio_data)
-            
-            return {
-                "status": "success",
-                "message": "Audio pushed to recognition stream",
-                "session_id": session_id
-            }
-        else:
-            # No active WebSocket - return message
-            logger.warning("no_active_session", session_id=session_id)
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Push PCM audio (16 kHz/16-bit/mono) into the live recogniser of the caller's own session."""
+    with http_errors("transcription.upload_failed"):
+        session_id = _clean_session_id(session_id)
+        ws_manager.assert_owner(session_id, owner)
+        service.find_state(owner, session_id)  # a session owned by someone else raises 403
+        capture = ws_manager.captures.get(session_id)
+        if capture is None or capture.owner != owner or not capture.accepting:
             return {
                 "status": "no_active_session",
-                "message": f"No active WebSocket session found for {session_id}. Please connect via WebSocket first.",
-                "session_id": session_id
+                "message": "No active transcription session for this session_id",
+                "session_id": session_id,
             }
-            
-    except Exception as e:
-        logger.error("audio_upload_error", 
-                    session_id=session_id,
-                    error=str(e))
-        return {
-            "status": "error",
-            "message": str(e),
-            "session_id": session_id
-        }
+        try:
+            while True:
+                chunk = await audio.read(UPLOAD_READ_BYTES)
+                if not chunk:
+                    break
+                if not ws_manager.push_audio_data(session_id, chunk, owner):
+                    return {
+                        "status": "no_active_session",
+                        "message": "No active transcription session for this session_id",
+                        "session_id": session_id,
+                    }
+        except CapacityExceeded:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never echo the exception text
+            logger.warning("transcription.upload_push_failed", session_id=session_id, error_type=type(exc).__name__)
+            return {
+                "status": "error",
+                "message": "Failed to push audio to the recognition stream",
+                "session_id": session_id,
+            }
+        return {"status": "success", "message": "Audio pushed to recognition stream", "session_id": session_id}
 
 
 @router.get("/session/{session_id}/transcript")
-async def get_session_transcript(session_id: str):
-    """
-    Get the accumulated transcript for a session.
-    
-    Args:
-        session_id: Session identifier
-        
-    Returns:
-        JSON with transcript segments
-    """
-    transcript = ws_manager.get_session_transcript(session_id)
-    
-    return {
-        "session_id": session_id,
-        "segments": transcript,
-        "count": len(transcript),
-        "total_duration_seconds": sum(
-            s.get("end_time_seconds", 0) - s.get("start_time_seconds", 0)
-            for s in transcript
-        )
-    }
+async def get_session_transcript(
+    session_id: str,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """The REDACTED transcript segments of the caller's own session."""
+    with http_errors("transcription.transcript_failed"):
+        ws_manager.assert_owner(session_id, owner)
+        segments = _public_segments(service.segments(owner, session_id))
+        return {
+            "session_id": session_id,
+            "segments": segments,
+            "count": len(segments),
+            "total_duration_seconds": _total_duration(segments),
+        }
 
 
 @router.post("/session/{session_id}/stop")
-async def stop_transcription(session_id: str):
-    """
-    Stop transcription for a session.
-    
-    Args:
-        session_id: Session identifier
-        
-    Returns:
-        Status message
-    """
-    ws_manager.disconnect(session_id)
-    
-    return {
-        "status": "success",
-        "message": f"Transcription stopped for session {session_id}"
-    }
+async def stop_session_transcription(
+    session_id: str,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Stop live capture for the caller's own session (idempotent)."""
+    with http_errors("transcription.stop_failed"):
+        ws_manager.assert_owner(session_id, owner)
+        service.get_state(owner, session_id)  # 404 unknown / 403 foreign
+        await ws_manager.disconnect(session_id, owner)
+        return {"status": "success", "message": f"Transcription stopped for session {session_id}"}
+
+
+__all__ = [
+    "TranscriptionWebSocketManager",
+    "router",
+    "set_orchestration_service",
+    "ws_manager",
+]

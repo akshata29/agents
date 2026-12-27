@@ -1,0 +1,241 @@
+name: deploy-bicep
+
+# Zero-secret Azure Bicep validation & OIDC gated deployment workflow (P01-T04 / DL-13).
+# Uses GitHub OIDC federation (id-token: write) with repository/environment variables ONLY:
+#   vars.AZURE_CLIENT_ID, vars.AZURE_TENANT_ID, vars.AZURE_SUBSCRIPTION_ID
+# Zero GitHub secrets are referenced (enforced by scripts/verify_secrets.ps1).
+
+on:
+  pull_request:
+    paths:
+      - 'infra/bicep/accelerators/**'
+      - 'scripts/test_apim_policy.ps1'
+      - 'scripts/Setup-AzureOidc.ps1'
+      - '.github/workflows/deploy-bicep.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Caldova environment (dev, stg, or prod)'
+        required: true
+        type: choice
+        default: 'dev'
+        options:
+          - dev
+          - stg
+          - prod
+      execution_mode:
+        description: 'Execution mode (validate-only is offline; what-if and deploy require pre-existing protected GitHub Environment)'
+        required: true
+        type: choice
+        default: 'what-if'
+        options:
+          - validate-only
+          - what-if
+          - deploy
+      impactful_action_approval:
+        description: 'Explicit human Impactful-Action Gate token (required; must equal APPROVED-BY-HUMAN-GATE when execution_mode == deploy)'
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+  deployments: read
+
+concurrency:
+  group: deploy-bicep-${{ github.ref }}-${{ inputs.environment || 'pr' }}
+  cancel-in-progress: false
+
+jobs:
+  static-validate:
+    name: Bicep Build, Param Validation, APIM Policy & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Bicep CLI
+        run: az bicep version
+
+      - name: Build subscription entrypoint (main.bicep)
+        run: az bicep build --file infra/bicep/accelerators/main.bicep
+
+      - name: Build environment parameter files (dev, stg, prod)
+        shell: pwsh
+        env:
+          ACCELERATOR_OWNER: validation
+          ACCELERATOR_APIM_PUBLISHER_EMAIL: validation@example.com
+          ACCELERATOR_BUDGET_CONTACT_EMAILS: validation@example.com
+        run: |
+          foreach ($envName in @('dev', 'stg', 'prod')) {
+            $paramFile = "infra/bicep/accelerators/main.$envName.bicepparam"
+            $outFile = Join-Path $env:RUNNER_TEMP "main.$envName.parameters.json"
+            az bicep build-params --file $paramFile --outfile $outFile
+            if ($LASTEXITCODE -ne 0) { throw "bicep build-params failed for $paramFile" }
+          }
+
+      - name: Validate APIM XML policies offline (S-02, S-13, S-25)
+        shell: pwsh
+        run: ./scripts/test_apim_policy.ps1 -OfflineValidate
+
+      - name: Verify zero committed secrets across infra, scripts, and workflows
+        shell: pwsh
+        run: ./scripts/verify_secrets.ps1 -Paths infra,scripts,.github
+
+  verify-environment-gate:
+    name: Enforce Pre-Existing Protected GitHub Environment & Approval Token (${{ inputs.environment }})
+    needs: static-validate
+    if: github.event_name == 'workflow_dispatch' && (inputs.execution_mode == 'what-if' || inputs.execution_mode == 'deploy')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Impactful-Action Gate Token & Pre-Existing Required Reviewers Rule (C-02)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ENV: ${{ inputs.environment }}
+          EXEC_MODE: ${{ inputs.execution_mode }}
+          APPROVAL_TOKEN: ${{ inputs.impactful_action_approval }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:EXEC_MODE -eq 'deploy' -and $env:APPROVAL_TOKEN -cne 'APPROVED-BY-HUMAN-GATE') {
+            throw "C-02 Gate Blocked: execution_mode='deploy' requires impactful_action_approval == 'APPROVED-BY-HUMAN-GATE'."
+          }
+
+          $envJson = gh api "repos/$env:REPO_SLUG/environments/$env:TARGET_ENV"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($envJson)) {
+            throw "C-02 Gate Blocked: GitHub Environment '$env:TARGET_ENV' does not exist in '$env:REPO_SLUG'. Refusing to let GitHub auto-create an unprotected environment."
+          }
+
+          $envObj = $envJson | ConvertFrom-Json
+          $reviewerRules = @(
+            $envObj.protection_rules | Where-Object {
+              $_.type -eq 'required_reviewers' -and $null -ne $_.reviewers -and @($_.reviewers).Count -ge 1
+            }
+          )
+          if ($reviewerRules.Count -lt 1) {
+            throw "C-02 Gate Blocked: GitHub Environment '$env:TARGET_ENV' lacks an active 'Required reviewers' protection rule with at least one reviewer."
+          }
+          Write-Host "Verified protected GitHub Environment '$env:TARGET_ENV' ($($reviewerRules.Count) required_reviewers rule(s))."
+
+  what-if:
+    name: Azure Subscription What-If (${{ inputs.environment }})
+    needs: verify-environment-gate
+    if: github.event_name == 'workflow_dispatch' && (inputs.execution_mode == 'what-if' || inputs.execution_mode == 'deploy')
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ACCELERATOR_OWNER: ${{ vars.ACCELERATOR_OWNER }}
+      ACCELERATOR_APIM_PUBLISHER_EMAIL: ${{ vars.ACCELERATOR_APIM_PUBLISHER_EMAIL }}
+      ACCELERATOR_BUDGET_CONTACT_EMAILS: ${{ vars.ACCELERATOR_BUDGET_CONTACT_EMAILS }}
+      ACCELERATOR_ENTRA_AUTH_CLIENT_ID: ${{ vars.ACCELERATOR_ENTRA_AUTH_CLIENT_ID }}
+      ACCELERATOR_APIM_AUDIENCE: ${{ vars.ACCELERATOR_APIM_AUDIENCE }}
+      ACCELERATOR_MCP_AUDIENCE: ${{ vars.ACCELERATOR_MCP_AUDIENCE }}
+      ACCELERATOR_FABRIC_CAPACITY_ID: ${{ vars.ACCELERATOR_FABRIC_CAPACITY_ID }}
+      ACCELERATOR_FABRIC_WORKSPACE_ID: ${{ vars.ACCELERATOR_FABRIC_WORKSPACE_ID }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login via Keyless OIDC Federation
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Run Subscription-Scoped ARM What-If (eastus2)
+        run: |
+          : "${ACCELERATOR_OWNER:?}" "${ACCELERATOR_APIM_PUBLISHER_EMAIL:?}" "${ACCELERATOR_BUDGET_CONTACT_EMAILS:?}"
+          : "${ACCELERATOR_APIM_AUDIENCE:?}" "${ACCELERATOR_MCP_AUDIENCE:?}"
+          az deployment sub what-if \
+            --name "whatif-ai-accel-${{ inputs.environment }}-${{ github.run_number }}" \
+            --location eastus2 \
+            --parameters infra/bicep/accelerators/main.${{ inputs.environment }}.bicepparam
+
+  deploy:
+    name: Gated Azure Deployment (${{ inputs.environment }})
+    needs: what-if
+    if: github.event_name == 'workflow_dispatch' && inputs.execution_mode == 'deploy' && inputs.impactful_action_approval == 'APPROVED-BY-HUMAN-GATE'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ACCELERATOR_OWNER: ${{ vars.ACCELERATOR_OWNER }}
+      ACCELERATOR_APIM_PUBLISHER_EMAIL: ${{ vars.ACCELERATOR_APIM_PUBLISHER_EMAIL }}
+      ACCELERATOR_BUDGET_CONTACT_EMAILS: ${{ vars.ACCELERATOR_BUDGET_CONTACT_EMAILS }}
+      ACCELERATOR_ENTRA_AUTH_CLIENT_ID: ${{ vars.ACCELERATOR_ENTRA_AUTH_CLIENT_ID }}
+      ACCELERATOR_APIM_AUDIENCE: ${{ vars.ACCELERATOR_APIM_AUDIENCE }}
+      ACCELERATOR_MCP_AUDIENCE: ${{ vars.ACCELERATOR_MCP_AUDIENCE }}
+      ACCELERATOR_FABRIC_CAPACITY_ID: ${{ vars.ACCELERATOR_FABRIC_CAPACITY_ID }}
+      ACCELERATOR_FABRIC_WORKSPACE_ID: ${{ vars.ACCELERATOR_FABRIC_WORKSPACE_ID }}
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+      deployments: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Pre-Deploy Impactful-Action Gate & Required Reviewers Verification (C-02)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ENV: ${{ inputs.environment }}
+          APPROVAL_TOKEN: ${{ inputs.impactful_action_approval }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:APPROVAL_TOKEN -cne 'APPROVED-BY-HUMAN-GATE') {
+            throw "C-02 Gate Blocked: impactful_action_approval must equal 'APPROVED-BY-HUMAN-GATE' before az deployment sub create."
+          }
+
+          $envJson = gh api "repos/$env:REPO_SLUG/environments/$env:TARGET_ENV"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($envJson)) {
+            throw "C-02 Gate Blocked: GitHub Environment '$env:TARGET_ENV' could not be verified via gh api."
+          }
+
+          $envObj = $envJson | ConvertFrom-Json
+          $reviewerRules = @(
+            $envObj.protection_rules | Where-Object {
+              $_.type -eq 'required_reviewers' -and $null -ne $_.reviewers -and @($_.reviewers).Count -ge 1
+            }
+          )
+          if ($reviewerRules.Count -lt 1) {
+            throw "C-02 Gate Blocked: GitHub Environment '$env:TARGET_ENV' must have at least one 'Required reviewers' protection rule configured."
+          }
+          Write-Host "C-02 Impactful-Action Gate verified: approval token valid and '$env:TARGET_ENV' has required reviewers."
+
+      - name: Azure Login via Keyless OIDC Federation
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy Subscription-Scoped Infrastructure (Impactful-Action Gate)
+        run: |
+          : "${ACCELERATOR_OWNER:?}" "${ACCELERATOR_APIM_PUBLISHER_EMAIL:?}" "${ACCELERATOR_BUDGET_CONTACT_EMAILS:?}"
+          : "${ACCELERATOR_APIM_AUDIENCE:?}" "${ACCELERATOR_MCP_AUDIENCE:?}"
+          az deployment sub create \
+            --name "deploy-ai-accel-${{ inputs.environment }}-${{ github.run_number }}" \
+            --location eastus2 \
+            --parameters infra/bicep/accelerators/main.${{ inputs.environment }}.bicepparam
+
+      - name: Run Live APIM Policy Contract Suite
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          ./scripts/test_apim_policy.ps1 -Environment ${{ inputs.environment }} `
+            -TenantId $env:AZURE_TENANT_ID -SubscriptionId $env:AZURE_SUBSCRIPTION_ID `
+            -GatewayAudience $env:ACCELERATOR_APIM_AUDIENCE

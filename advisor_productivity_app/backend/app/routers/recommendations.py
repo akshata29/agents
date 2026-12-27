@@ -1,432 +1,192 @@
-"""
-Recommendation Router
+"""Recommendation endpoints (REST + WebSocket) - drafts for the advisor, never client-facing releases.
 
-Provides REST and WebSocket endpoints for investment recommendations.
-Integrates with sentiment analysis for context-aware suggestions.
+RAI / privacy contract (P02-T04; a durable approval and audit graph is a later phase, so this stays fail-closed):
+
+* Product selection is bound **solely** to the advisor-confirmed structured profile held by the server
+  (``PUT /orchestration/sessions/{id}/profile``). Sentiment, "investment readiness", emotions and tone are never an
+  input. A missing / unconfirmed / incomplete profile makes the agent **abstain and list the missing facts**.
+* Client-supplied ``sentiment_data`` / ``client_profile`` / ``context`` are ignored: an unverified request body cannot
+  change what is recommended. Text (``text`` / ``conversation_context``) is untrusted raw text: it is redacted
+  server-side first and only used for education / conversation guidance when the session holds no transcript.
+* Results are **drafts** (``release_status = draft_pending_approval`` in compliance mode, ``released_to_client = false``).
+  There is no release endpoint here and recommendations are generated only on explicit request (no word-count trigger).
+* Everything is bound to the authenticated principal's session (403/404 for other owners' sessions).
 """
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Query
-from typing import Dict, Any, List, Optional
-import asyncio
-import json
-from datetime import datetime
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
 import structlog
+from fastapi import APIRouter, Body, Depends, Query, WebSocket
+from pydantic import BaseModel, ConfigDict, Field
 
-from ..agents.recommendation_agent import InvestmentRecommendationAgent
-from ..models.task_models import (
-    InvestmentRecommendation,
-    RecommendationType
-)
-from ..infra.settings import get_settings
+from ..auth import require_user
+from ..errors import InvalidRequest, http_errors
+from ..services.orchestration_service import OrchestrationService, get_service
+from ..ws_support import Reply, SessionSocketRegistry, now_iso, plain_error, serve_socket
 
 logger = structlog.get_logger(__name__)
-router = APIRouter(prefix="/recommendations", tags=["recommendations"])
 
-# Initialize settings
-settings = get_settings()
+router = APIRouter(prefix="/recommendations", tags=["recommendations"], dependencies=[Depends(require_user)])
 
-# Initialize recommendation agent
-recommendation_agent = InvestmentRecommendationAgent(settings)
+_TEXT_FIELD_MAX = 2_000_000
+_MAX_PRIORITIZE_ITEMS = 200
 
 
-class RecommendationWebSocketManager:
-    """Manages WebSocket connections for real-time recommendations."""
-    
-    def __init__(self):
-        self.active_connections: Dict[str, WebSocket] = {}
-        self.session_data: Dict[str, Dict[str, Any]] = {}
-        
-    async def connect(self, websocket: WebSocket, session_id: str):
-        """Accept and register a WebSocket connection."""
-        await websocket.accept()
-        self.active_connections[session_id] = websocket
-        self.session_data[session_id] = {
-            "connected_at": datetime.utcnow().isoformat(),
-            "recommendations": [],
-            "last_update": None
-        }
-        logger.info(
-            "Recommendation WebSocket connected",
-            session_id=session_id,
-            total_connections=len(self.active_connections)
+class RecommendationWebSocketManager(SessionSocketRegistry):
+    """Live recommendation sockets, one per session. History lives in the session state of the service."""
+
+    def __init__(self) -> None:
+        super().__init__("recommendations")
+
+    async def send_recommendations(self, session_id: str, recommendations: Dict[str, Any]) -> bool:
+        """Push one recommendation draft to the session's socket (no-op when none is connected)."""
+        return await self.send(
+            session_id, {"type": "recommendations_update", "timestamp": now_iso(), "data": recommendations}
         )
-    
-    def disconnect(self, session_id: str):
-        """Remove a WebSocket connection."""
-        if session_id in self.active_connections:
-            del self.active_connections[session_id]
-        if session_id in self.session_data:
-            del self.session_data[session_id]
-        logger.info(
-            "Recommendation WebSocket disconnected",
-            session_id=session_id,
-            remaining_connections=len(self.active_connections)
-        )
-    
-    async def send_recommendations(
-        self,
-        session_id: str,
-        recommendations: Dict[str, Any]
-    ):
-        """Send recommendations to client."""
-        if session_id in self.active_connections:
-            try:
-                websocket = self.active_connections[session_id]
-                await websocket.send_json({
-                    "type": "recommendations_update",
-                    "timestamp": datetime.utcnow().isoformat(),
-                    "data": recommendations
-                })
-                
-                # Store in history
-                if session_id in self.session_data:
-                    self.session_data[session_id]["recommendations"].append({
-                        "timestamp": datetime.utcnow().isoformat(),
-                        "recommendations": recommendations
-                    })
-                    self.session_data[session_id]["last_update"] = recommendations
-                
-            except Exception as e:
-                logger.error(
-                    "Failed to send recommendations",
-                    session_id=session_id,
-                    error=str(e)
-                )
-    
-    async def send_error(self, session_id: str, error_message: str):
-        """Send error message to client."""
-        if session_id in self.active_connections:
-            try:
-                websocket = self.active_connections[session_id]
-                await websocket.send_json({
-                    "type": "error",
-                    "timestamp": datetime.utcnow().isoformat(),
-                    "message": error_message
-                })
-            except Exception as e:
-                logger.error(
-                    "Failed to send error message",
-                    session_id=session_id,
-                    error=str(e)
-                )
-    
-    def get_session_data(self, session_id: str) -> Optional[Dict[str, Any]]:
-        """Get session data."""
-        return self.session_data.get(session_id)
+
+    async def send_error(self, session_id: str, error_message: str) -> bool:
+        return await self.send(session_id, plain_error("recommendation_error", error_message))
 
 
 # Global manager instance
 recommendation_ws_manager = RecommendationWebSocketManager()
 
 
+# ------------------------------------------------------------------------------------------------ WebSocket
 @router.websocket("/ws/{session_id}")
-async def recommendation_websocket(websocket: WebSocket, session_id: str):
+async def recommendation_websocket(websocket: WebSocket, session_id: str, owner: str = Depends(require_user)) -> None:
+    """Draft recommendations for the caller's own session.
+
+    Client sends ``{"type": "generate", "conversation_context": "optional text"}`` (any ``sentiment_data`` /
+    ``client_profile`` is ignored), ``{"type": "get_history"}`` or ``{"type": "ping"}``.
+    Server sends ``recommendations_update`` (``data`` = draft or abstention), ``history``, ``pong`` and content-free
+    ``error`` events.
     """
-    WebSocket endpoint for real-time recommendations.
-    
-    Client sends:
-    {
-        "type": "generate",
-        "conversation_context": "recent conversation text",
-        "sentiment_data": {...},
-        "client_profile": {...}
-    }
-    
-    Server sends:
-    {
-        "type": "recommendations_update",
-        "timestamp": "ISO timestamp",
-        "data": {recommendation results}
-    }
-    """
-    await recommendation_ws_manager.connect(websocket, session_id)
-    
-    try:
-        while True:
-            # Receive message from client
-            data = await websocket.receive_json()
-            
-            message_type = data.get("type")
-            
-            if message_type == "generate":
-                # Extract context
-                conversation_context = data.get("conversation_context", "")
-                sentiment_data = data.get("sentiment_data", {})
-                client_profile = data.get("client_profile", {})
-                
-                if not conversation_context:
-                    await recommendation_ws_manager.send_error(
-                        session_id,
-                        "No conversation context provided"
-                    )
-                    continue
-                
-                # Generate recommendations
-                try:
-                    result = await recommendation_agent.generate_recommendations(
-                        conversation_context=conversation_context,
-                        sentiment_data=sentiment_data,
-                        session_id=session_id,
-                        client_profile=client_profile,
-                        context=data
-                    )
-                    
-                    # Send result to client
-                    await recommendation_ws_manager.send_recommendations(
-                        session_id,
-                        result
-                    )
-                    
-                except Exception as e:
-                    logger.error(
-                        "Recommendation generation failed",
-                        session_id=session_id,
-                        error=str(e),
-                        exc_info=True
-                    )
-                    await recommendation_ws_manager.send_error(
-                        session_id,
-                        f"Recommendation generation failed: {str(e)}"
-                    )
-            
-            elif message_type == "get_history":
-                # Send recommendation history
-                session_data = recommendation_ws_manager.get_session_data(session_id)
-                if session_data:
-                    await websocket.send_json({
-                        "type": "history",
-                        "data": session_data["recommendations"]
-                    })
-            
-            elif message_type == "ping":
-                # Heartbeat
-                await websocket.send_json({
-                    "type": "pong",
-                    "timestamp": datetime.utcnow().isoformat()
-                })
-            
-            else:
-                await recommendation_ws_manager.send_error(
-                    session_id,
-                    f"Unknown message type: {message_type}"
-                )
-    
-    except WebSocketDisconnect:
-        logger.info("Client disconnected", session_id=session_id)
-        recommendation_ws_manager.disconnect(session_id)
-    
-    except Exception as e:
-        logger.error(
-            "WebSocket error",
-            session_id=session_id,
-            error=str(e),
-            exc_info=True
-        )
-        recommendation_ws_manager.disconnect(session_id)
+
+    async def handle(service: OrchestrationService, message: Dict[str, Any], reply: Reply) -> None:
+        kind = message.get("type")
+        if kind == "generate":
+            context = message.get("conversation_context")
+            result = await service.generate_recommendations(
+                owner, session_id, context if isinstance(context, str) else None
+            )
+            await reply({"type": "recommendations_update", "timestamp": now_iso(), "data": result})
+        elif kind == "get_history":
+            history = service.recommendation_history(owner, session_id)["history"]
+            await reply({"type": "history", "data": history})
+        elif kind == "ping":
+            await reply({"type": "pong", "timestamp": now_iso()})
+        else:
+            await reply(plain_error("unknown_message_type", "Unknown message type"))
+
+    await serve_socket(websocket, recommendation_ws_manager, session_id, owner, handle)
+
+
+# ----------------------------------------------------------------------------------------------------- REST
+class GenerateRequest(BaseModel):
+    """Body of the generate endpoints. Unknown fields (``sentiment_data``, ``client_profile`` ...) are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: Optional[str] = Field(default=None, max_length=128)
+    text: Optional[str] = Field(default=None, max_length=_TEXT_FIELD_MAX)
+    conversation_context: Optional[str] = Field(default=None, max_length=_TEXT_FIELD_MAX)
+
+    def context_text(self) -> Optional[str]:
+        return self.conversation_context if self.conversation_context else self.text
+
+
+@router.post("/generate/{session_id}")
+async def generate_session_recommendations(
+    session_id: str,
+    request: Optional[GenerateRequest] = Body(default=None),
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Draft recommendations for the caller's session from its confirmed profile (abstains when incomplete)."""
+    with http_errors("recommendations.generate_failed"):
+        context = request.context_text() if request else None
+        result = await service.generate_recommendations(owner, session_id, context)
+        return {"status": "success", "recommendations": result}
 
 
 @router.post("/generate")
 async def generate_recommendations(
-    conversation_context: str,
-    sentiment_data: Optional[Dict[str, Any]] = None,
-    client_profile: Optional[Dict[str, Any]] = None,
-    session_id: Optional[str] = None
-):
-    """
-    REST endpoint for generating recommendations.
-    
-    Use for batch generation or historical analysis.
-    For real-time recommendations, use the WebSocket endpoint.
-    """
-    try:
-        if not conversation_context or len(conversation_context.strip()) == 0:
-            raise HTTPException(status_code=400, detail="No conversation context provided")
-        
-        result = await recommendation_agent.generate_recommendations(
-            conversation_context=conversation_context,
-            sentiment_data=sentiment_data,
-            session_id=session_id,
-            client_profile=client_profile
-        )
-        
-        return {
-            "status": "success",
-            "recommendations": result
-        }
-    
-    except Exception as e:
-        logger.error("Recommendation generation failed", error=str(e), exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Recommendation generation failed: {str(e)}"
-        )
-
-
-@router.post("/filter")
-async def filter_recommendations(
-    recommendations: List[Dict[str, Any]],
-    risk_tolerance: str,
-    investment_readiness: Optional[float] = None
-):
-    """
-    Filter existing recommendations by risk tolerance and readiness.
-    
-    Request body:
-    {
-        "recommendations": [...],
-        "risk_tolerance": "conservative|moderate|aggressive|very_aggressive",
-        "investment_readiness": 0.0-1.0 (optional)
-    }
-    """
-    try:
-        if not recommendations:
-            raise HTTPException(status_code=400, detail="No recommendations provided")
-        
-        # Filter by risk tolerance
-        filtered = await recommendation_agent.filter_recommendations_by_risk(
-            recommendations=recommendations,
-            risk_tolerance=risk_tolerance
-        )
-        
-        # Filter by readiness if provided
-        if investment_readiness is not None:
-            filtered = [
-                rec for rec in filtered
-                if rec.get("suitable_for", {}).get("investment_readiness", 0) <= investment_readiness
-            ]
-        
-        return {
-            "status": "success",
-            "original_count": len(recommendations),
-            "filtered_count": len(filtered),
-            "recommendations": filtered
-        }
-    
-    except Exception as e:
-        logger.error("Recommendation filtering failed", error=str(e), exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Recommendation filtering failed: {str(e)}"
-        )
+    request: GenerateRequest,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Same as ``/generate/{session_id}`` with the session id in the body (required: the profile is session state)."""
+    with http_errors("recommendations.generate_failed"):
+        if not request.session_id:
+            raise InvalidRequest("session_required")
+        result = await service.generate_recommendations(owner, request.session_id, request.context_text())
+        return {"status": "success", "recommendations": result}
 
 
 @router.post("/prioritize")
 async def prioritize_recommendations(
-    recommendations: List[Dict[str, Any]],
-    max_count: int = 5
-):
-    """
-    Prioritize recommendations by confidence and priority.
-    
-    Returns top N recommendations sorted by priority (high→low) and confidence.
-    """
-    try:
+    recommendations: List[Dict[str, Any]] = Body(...),
+    max_count: int = Query(default=5, ge=1, le=50),
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Order recommendation items by priority then stated confidence (pure sort; no model call, nothing stored)."""
+    with http_errors("recommendations.prioritize_failed"):
         if not recommendations:
-            raise HTTPException(status_code=400, detail="No recommendations provided")
-        
-        prioritized = await recommendation_agent.prioritize_recommendations(
-            recommendations=recommendations,
-            max_count=max_count
+            raise InvalidRequest("no_recommendations")
+        if len(recommendations) > _MAX_PRIORITIZE_ITEMS:
+            raise InvalidRequest("too_many_recommendations")
+        prioritized = await service.runtime.recommendation.prioritize_recommendations(
+            recommendations, max_count=max_count
         )
-        
         return {
             "status": "success",
             "original_count": len(recommendations),
             "prioritized_count": len(prioritized),
-            "recommendations": prioritized
+            "recommendations": prioritized,
         }
-    
-    except Exception as e:
-        logger.error("Recommendation prioritization failed", error=str(e), exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Recommendation prioritization failed: {str(e)}"
-        )
 
 
 @router.get("/session/{session_id}/history")
-async def get_recommendation_history(session_id: str):
-    """Get recommendation history for a session."""
-    session_data = recommendation_ws_manager.get_session_data(session_id)
-    
-    if not session_data:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No recommendation data found for session {session_id}"
-        )
-    
-    return {
-        "status": "success",
-        "session_id": session_id,
-        "connected_at": session_data.get("connected_at"),
-        "history": session_data.get("recommendations", []),
-        "last_update": session_data.get("last_update")
-    }
+async def get_recommendation_history(
+    session_id: str,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Recommendation drafts generated for the caller's own session."""
+    with http_errors("recommendations.history_failed"):
+        return {"status": "success", **service.recommendation_history(owner, session_id)}
 
 
 @router.get("/session/{session_id}/summary")
-async def get_recommendation_summary(session_id: str):
-    """Get aggregated recommendation summary for a session."""
-    session_data = recommendation_ws_manager.get_session_data(session_id)
-    
-    if not session_data:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No recommendation data found for session {session_id}"
-        )
-    
-    history = session_data.get("recommendations", [])
-    
-    if not history:
-        return {
-            "status": "success",
-            "session_id": session_id,
-            "message": "No recommendation history available"
-        }
-    
-    # Aggregate metrics
-    total_recommendations = 0
-    product_recs = 0
-    education_recs = 0
-    high_priority = 0
-    avg_confidence = 0.0
-    confidence_scores = []
-    
-    for item in history:
-        recs_data = item.get("recommendations", {})
-        
-        investment_recs = recs_data.get("investment_recommendations", [])
-        education_recs_list = recs_data.get("education_recommendations", [])
-        
-        total_recommendations += len(investment_recs) + len(education_recs_list)
-        product_recs += len(investment_recs)
-        education_recs += len(education_recs_list)
-        
-        for rec in investment_recs:
-            if rec.get("priority") == "high":
-                high_priority += 1
-            if "confidence" in rec:
-                confidence_scores.append(rec["confidence"])
-    
-    if confidence_scores:
-        avg_confidence = sum(confidence_scores) / len(confidence_scores)
-    
-    return {
-        "status": "success",
-        "session_id": session_id,
-        "summary": {
-            "total_recommendation_sets": len(history),
-            "total_recommendations": total_recommendations,
-            "product_recommendations": product_recs,
-            "education_recommendations": education_recs,
-            "high_priority_count": high_priority,
-            "average_confidence": round(avg_confidence, 3),
-            "last_update": session_data.get("last_update")
-        }
-    }
+async def get_recommendation_summary(
+    session_id: str,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Aggregated recommendation counts of the caller's own session."""
+    with http_errors("recommendations.summary_failed"):
+        summary = service.recommendation_session_summary(owner, session_id)
+        if summary is None:
+            return {"status": "success", "session_id": session_id, "message": "No recommendation history available"}
+        return {"status": "success", "session_id": session_id, "summary": summary}
 
 
 @router.get("/capabilities")
-async def get_capabilities():
-    """Get recommendation agent capabilities."""
-    return recommendation_agent.get_capabilities()
+async def get_capabilities(service: OrchestrationService = Depends(get_service)) -> Dict[str, Any]:
+    """Static description of the recommendation agent (no session data)."""
+    with http_errors("recommendations.capabilities_failed"):
+        return service.runtime.recommendation.get_capabilities()
+
+
+__all__ = [
+    "RecommendationWebSocketManager",
+    "generate_recommendations",
+    "generate_session_recommendations",
+    "prioritize_recommendations",
+    "recommendation_ws_manager",
+    "router",
+]

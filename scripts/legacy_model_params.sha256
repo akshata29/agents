@@ -1,0 +1,6 @@
+# SHA-256 (LF-normalised) of the identical legacy model_params.py copies (P01-T01 / DL-10).
+# Copies: finagent_dynamic_app/backend/app/infra/model_params.py
+#         deep_research_app/backend/app/maf/model_params.py
+#         advisor_productivity_app/backend/app/infra/model_params.py
+# Refresh ONLY when all three copies are edited together.
+65dcb57cb79315587730550d913d41074d5df485190ee87c543a866e9d9130c6

@@ -9,7 +9,7 @@ FinAgent Dynamic App is a Microsoft Agent Framework (MAF) reference solution for
 - ReAct-inspired planner assembles tailored research workflows and enforces human approval checkpoints before execution.
 - Multi-source data integration across Yahoo Finance (MCP server), Financial Modeling Prep (FMP), SEC EDGAR, and Azure OpenAI reasoning.
 - **Azure API Management AI Gateway** integration with authentication, load balancing, rate limiting, monitoring, and security guardrails.
-- Cosmos DB-backed persistence that preserves plans, steps, artifacts, and searchable history with resume support.
+- Cosmos DB-backed persistence for plans, steps, artifacts, and searchable history. Durable MAF workflow checkpoints remain planned work.
 - Modern dashboard with plan visualization, dependency graph, live execution monitor, and past session explorer.
 - Extensible agent taxonomy based on `finagentsk`, including synthesis agents that leverage dual-context patterns for comprehensive summaries.
 
@@ -46,7 +46,7 @@ React UI ─REST/WebSocket──> FastAPI Backend ──> Task Orchestrator (MAF
 | --- | --- | --- |
 | Planner | Dynamic planning | ReAct reasoning, dependency mapping, tool selection, approval checkpoints |
 | Company | Market intelligence | Yahoo Finance MCP data, real-time quotes, analyst recommendations, market sentiment |
-| SEC | Regulatory analysis | 10-K/10-Q parsing, risk factor extraction, MD&A summarization |
+| SEC | Regulatory analysis | Retrieved structured filing sections; unavailable narrative sections are not inferred |
 | Earnings | Call insight | Transcript retrieval, outlook extraction, tone analysis |
 | Fundamentals | Financial health | Ratio computation, Altman Z-Score, Piotroski F-Score, multi-year trends |
 | Technicals | Chart signals | Indicator suite (EMA, RSI, MACD, Bollinger), support/resistance, rating synthesis |
@@ -62,51 +62,90 @@ React UI ─REST/WebSocket──> FastAPI Backend ──> Task Orchestrator (MAF
 
 ## Local Setup
 
-### Backend
+### Refactored runtime configuration
 
-```powershell
-cd finagent_dynamic_app/backend
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-copy .env.template .env
-# Populate .env with Azure OpenAI, FMP, Cosmos DB, and optional telemetry values
-uvicorn app.main:app --reload --port 8000
+The backend uses `accelerator_common` for telemetry, identity validation and Cosmos transport.
+`OBS_EXPORT_MODE` selects the shared telemetry exporter. Shared telemetry is initialized
+when the app is created, before its ASGI middleware stack is built; process environment
+values override `backend/.env` values. The agent factory does not initialize a second
+provider or override `OBS_EXPORT_MODE=none`. The module-level app and additional apps
+created by `create_app()` share the process providers while each receives request
+instrumentation. Local console and configured OTLP span exports pass through the shared
+redaction policy. The standalone M365 host installs the same logging redaction policy at
+startup; exception logs retain a sanitized traceback and correlation ID. The removed
+app-local telemetry initializer and APIM instrumentation-key setting are not used.
+`/health` returns 503 until startup
+finishes and after shutdown. The lifespan owns one orchestrator for all API routes and
+attempts both Cosmos and agent-client cleanup even when either close operation fails.
+
+The `accelerator-common[otlp]` extra supplies the gRPC exporter; HTTP/protobuf needs
+the matching OpenTelemetry HTTP exporter. Missing exporters are reported as degraded.
+Keep sensitive-data capture off; if explicitly enabled for local synthetic data,
+use only a local collector.
+
+For the Caldova development resources, explicitly configure:
+
+```dotenv
+COSMOS_DB_DATABASE=accelerator_state
+COSMOS_DB_CONTAINER=finagent_sessions
+ACCELERATOR_STATE_CONTAINER=finagent_sessions
+APIM_AUDIENCE_SCOPE=<environment-id>/.default
 ```
 
-### Yahoo Finance MCP Server
+`COSMOS_ENDPOINT` and `WEBPUBSUB_ENDPOINT` from the infrastructure are accepted alongside
+the existing `COSMOSDB_ENDPOINT` and `WEB_PUBSUB_ENDPOINT` aliases. Set the three Cosmos names
+above together to avoid unintentionally selecting the read-only legacy fallback.
+Deleting a session with any legacy records returns 409 without deleting its active records;
+legacy retirement is a separate approved operation.
+
+Requests must carry a valid Entra access token. A cookie-authenticated EasyAuth deployment
+must enable its token store and request this API's delegated scope, so that
+`X-MS-TOKEN-AAD-ACCESS-TOKEN` contains an API-audience token rather than a Graph token.
+The backend validates that token's signature, issuer, audience and expiry just like an
+explicit bearer token. A principal-id header alone never authenticates a caller.
+These are deployment prerequisites, not evidence that the deployed app is already usable.
+
+For local development, set `AZURE_TENANT_ID` and `AZURE_AUTH_CLIENT_ID` in `backend\.env`
+to the tenant and the web API registration exposing `access_as_user`. Sign in with `az login`.
+`npm run dev:local` opens a private local browser session and uses that existing delegated
+Azure CLI identity through a loopback-only, same-origin development bridge. A per-launch
+session capability protects the bridge; the Entra token stays server-side and is validated
+by the backend.
+This bridge is for a trusted local workstation, not a deployed or shared server. A deployed
+EasyAuth app still needs its own approved Entra configuration. No sample user is needed.
+
+After dependencies and `backend\.env` are configured, start the two local servers:
 
 ```powershell
-cd finagent_dynamic_app/backend/mcp_servers
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-python start_server.py
+cd finagent_dynamic_app
+pwsh .\dev.ps1
 ```
 
-Server listens on `http://localhost:8001/sse` by default; align `YAHOO_FINANCE_MCP_URL` in backend `.env` accordingly.
+Use the private browser tab opened by the frontend launcher. Backend startup and sign-in do **not** prove Cosmos
+data-plane access: the workstation also needs an organization-approved network path and
+a scoped Cosmos data role. The existing Yahoo MCP server is a legacy integration and
+is not accepted as the planned authenticated MCP replacement. Web PubSub is optional
+for chat updates; when unavailable, the UI polls persisted status instead.
 
-### Frontend
-
-```powershell
-cd finagent_dynamic_app/frontend
-npm install
-echo "VITE_API_BASE_URL=http://localhost:8000" > .env
-npm run dev -- --port 5173
-```
-
-Browse to `http://localhost:5173` to launch the research experience.
+See [the quickstart](docs/QUICKSTART.md) for installation and current limitations.
 
 ## Environment Variables
 
 Configure `backend/.env` with the following keys:
 
 ```
-AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com
-AZURE_OPENAI_API_KEY=<key>
-AZURE_OPENAI_DEPLOYMENT=gpt-4o
-AZURE_OPENAI_API_VERSION=2024-08-01-preview
-AZURE_OPENAI_CHAT_DEPLOYMENT_NAME=gpt-4o
+# Models are reached keyless with Microsoft Entra ID: no API key is read by the application.
+# Preferred: the APIM AI gateway. APIM_AUDIENCE_SCOPE is "<gateway-app-id>/.default".
+APIM_GATEWAY_URL=https://<apim-name>.azure-api.net
+APIM_AUDIENCE_SCOPE=<gateway-app-id>/.default
+# Alternative without a gateway: a Foundry project endpoint.
+# AZURE_AI_PROJECT_ENDPOINT=https://<resource>.services.ai.azure.com/api/projects/<project>
+# Logical model roles -> deployment aliases (override per environment).
+MODEL_PLANNER=gpt-5.4
+MODEL_SPECIALIST=gpt-5.4
+MODEL_SYNTHESIZER=gpt-5.6-sol
+MODEL_FAST=gpt-5.4-mini
+MODEL_ROUTER=model-router
 
 FMP_API_KEY=<fmp-api-key>
 YAHOO_FINANCE_ENABLED=true
@@ -116,12 +155,15 @@ MCP_ENABLED=true
 SEC_API_KEY=<optional-sec-key>
 SEC_USER_AGENT=your-company contact@example.com
 
-COSMOS_DB_ENDPOINT=https://<account>.documents.azure.com:443/
-COSMOS_DB_KEY=<cosmos-key>
+# Cosmos DB is accessed keyless (managed identity / developer login): no account key is read.
+COSMOSDB_ENDPOINT=https://<account>.documents.azure.com:443/
 COSMOS_DB_DATABASE=finagent
-COSMOS_DB_CONTAINER=sessions
+# Legacy container: read-only fallback for data written before the shared state store.
+COSMOS_DB_CONTAINER=dynamic
+# Shared state container: every new write goes here. It must already exist (the app never creates containers).
+ACCELERATOR_STATE_CONTAINER=accelerator_state
 
-AZURE_STORAGE_CONNECTION_STRING=<storage-connection-string>
+# Storage is keyless: no storage connection string or account key is read.
 AZURE_STORAGE_CONTAINER=financial-reports
 
 APPLICATIONINSIGHTS_CONNECTION_STRING=<optional-app-insights-connection-string>
@@ -142,9 +184,9 @@ npm run test
 
 ## Deployment Notes
 
-- `deploy.ps1` builds containers, pushes to Azure Container Registry, and provisions App Service and Container Apps for the MCP server.
-- `deploy_mcp.ps1` targets only the Yahoo Finance MCP workload when you want to update the tool layer independently.
-- Environment variables for production are derived from `.env` and ARM parameters; ensure Cosmos DB network rules and Application Insights connections are configured before invoking the scripts.
+- `pwsh .\finagent_dynamic_app\deploy.ps1 -BuildOnly`, run from the repository root with Docker available, builds the primary application image locally without Azure login, push or deployment. Without `-BuildOnly`, the script refuses the retired deployment path.
+- Deployment requires the separately approved Caldova Container Apps/private-registry process. The existing `deploy_mcp.ps1` is a legacy script, not a validated or approved cutover path.
+- Supply production configuration explicitly through approved infrastructure and Key Vault references, including the exact Cosmos topology and API-audience token settings described above. A local `.env` is not automatically transferred to Azure.
 
 ## Documentation
 

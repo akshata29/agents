@@ -9,35 +9,32 @@ and the framework automatically handles function calling via Azure AI Agents.
 """
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Dict, List, Optional, AsyncIterable, Annotated
 from datetime import date, timedelta
 import structlog
 import json
+import re
 
 # Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentRunResponseUpdate, AgentThread
+from agent_framework import AgentResponse, AgentResponseUpdate, AgentSession, Content, MCPStreamableHTTPTool, Message
+from .base import AgentExecutionError, DataUnavailableError, SpecialistAgent
 from agent_framework.observability import get_tracer
 from pydantic import Field
 
-# Import data providers
-import sys
-from pathlib import Path
-bridge_dir = Path(__file__).parent.parent
-if str(bridge_dir) not in sys.path:
-    sys.path.insert(0, str(bridge_dir))
+from ..helpers.fmputils import FMPProviderError, FMPUtils
+from .tool_parameters import validate_tool_parameters
 
-from helpers.fmputils import FMPUtils
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
-# Import MCP client for calling Yahoo Finance MCP server
-from mcp import ClientSession
-from mcp.client.sse import sse_client
+from ..maf.mcp_adapter import _validate_server_url
 from opentelemetry.trace import SpanKind
 
 logger = structlog.get_logger(__name__)
 
 
-class CompanyAgent(BaseAgent):
+class CompanyAgent(SpecialistAgent):
     """
     Company Analyst Agent - Financial intelligence specialist (MAF compliant).
     
@@ -68,9 +65,10 @@ Be data-driven, factual, and provide actionable insights."""
         name: str = "CompanyAgent",
         description: str = "Company intelligence and market data specialist",
         chat_client: Any = None,
-        model: str = "gpt-4o",
+        model: Optional[str] = None,
         fmp_api_key: Optional[str] = None,
-        mcp_server_url: Optional[str] = None
+        mcp_server_url: Optional[str] = None,
+        mcp_api_key: Optional[str] = None,
     ):
         """Initialize Company Agent with MCP Server integration."""
         logger.info(
@@ -79,7 +77,7 @@ Be data-driven, factual, and provide actionable insights."""
             has_chat_client=chat_client is not None,
             model=model,
             has_fmp_key=fmp_api_key is not None,
-            mcp_url=mcp_server_url
+            mcp_configured=bool(mcp_server_url)
         )
         
         super().__init__(name=name, description=description)
@@ -92,16 +90,63 @@ Be data-driven, factual, and provide actionable insights."""
         
         # Initialize data providers
         self.fmp_utils = FMPUtils(fmp_api_key) if fmp_api_key else None
-        self.mcp_server_url = mcp_server_url or "http://localhost:8001/sse"
-        self.mcp_session: Optional[ClientSession] = None
+        self.mcp_server_url = mcp_server_url or "http://127.0.0.1:8001/mcp"
+        self._mcp_api_key = mcp_api_key
         
         logger.info(
             "CompanyAgent initialized with MCP Server tools",
-            mcp_server_url=self.mcp_server_url,
+            mcp_configured=bool(self.mcp_server_url),
             has_fmp_utils=self.fmp_utils is not None,
             agent_name=self.name
         )
     
+    @staticmethod
+    def _usable_yahoo_text(value: str, *, require_rows: bool = False) -> bool:
+        text = value.strip()
+        if not text or re.match(r"^(error\b|no (news|recommendations|data|articles)\b|company ticker\b.*not found)", text, re.I):
+            return False
+        if text.lower() in {"[]", "{}", "null", "none"}:
+            return False
+        if require_rows:
+            try:
+                rows = json.loads(text)
+            except ValueError:
+                return False
+            return isinstance(rows, list) and any(isinstance(row, dict) and row for row in rows)
+        return True
+
+    @asynccontextmanager
+    async def _yahoo_session(self, allowed_tools: set[str]):
+        _validate_server_url(self.mcp_server_url)
+        parts = urlsplit(self.mcp_server_url)
+        if (
+            not parts.path.rstrip("/").endswith("/mcp")
+            or parts.username or parts.password or parts.query or parts.fragment
+        ):
+            raise ValueError("Yahoo MCP requires a Streamable HTTP endpoint")
+        if not self._mcp_api_key:
+            raise ValueError("Yahoo MCP authentication is not configured")
+        client = MCPStreamableHTTPTool(
+            "yahoo_finance", self.mcp_server_url, allowed_tools=sorted(allowed_tools),
+            static_headers={"X-API-Key": self._mcp_api_key},
+            load_prompts=False, tool_result_content="content_only",
+        )
+        try:
+            await client.connect()
+
+            class Session:
+                async def call_tool(self, name, arguments):
+                    if name not in allowed_tools:
+                        raise ValueError("MCP tool was not reviewed")
+                    content = await client.call_tool(name, **arguments)
+                    if isinstance(content, str):
+                        content = [SimpleNamespace(text=content)]
+                    return SimpleNamespace(content=content, isError=False)
+
+            yield Session()
+        finally:
+            await client.close()
+
     @staticmethod
     def get_tools_info() -> Dict[str, Dict[str, Any]]:
         """
@@ -154,13 +199,14 @@ Be data-driven, factual, and provide actionable insights."""
         """Agent capabilities (list of available tools)."""
         return list(self.get_tools_info().keys())
     
-    async def run(
+    async def _run_impl(
         self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
+        messages: str | Message | list[str] | list[Message] | None = None,
         *,
-        thread: AgentThread | None = None,
+        stream: bool = False,
+        session: AgentSession | None = None,
         **kwargs: Any
-    ) -> AgentRunResponse:
+    ) -> AgentResponse:
         """
         Execute company analysis task (MAF required method).
         
@@ -170,17 +216,17 @@ Be data-driven, factual, and provide actionable insights."""
             **kwargs: Additional context (ticker, context dict, etc.)
             
         Returns:
-            AgentRunResponse containing the agent's analysis
+            AgentResponse containing the agent's analysis
         """
         # Normalize input messages to a list
         normalized_messages = self._normalize_messages(messages)
         
         if not normalized_messages:
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text="Hello! I'm a company intelligence agent. Please provide a ticker symbol.")]
+            response_message = Message(
+                role="assistant",
+                contents=[Content.from_text(text="Hello! I'm a company intelligence agent. Please provide a ticker symbol.")]
             )
-            return AgentRunResponse(messages=[response_message])
+            return AgentResponse(messages=[response_message])
         
         # Get context from kwargs
         context = kwargs.get("context", {})
@@ -203,7 +249,7 @@ Be data-driven, factual, and provide actionable insights."""
         
         logger.info(
             "CompanyAgent starting",
-            task=task[:200],  # Log first 200 chars
+            task_length=len(task),
             ticker=ticker,
             context_keys=list(context.keys())
         )
@@ -212,6 +258,8 @@ Be data-driven, factual, and provide actionable insights."""
         # The planner should specify tool names like "Function: get_recommendations"
         logger.info(f"Determining which MCP tools to call for task")
         market_data = await self._fetch_data_for_task(ticker, task, context)
+        if not market_data:
+            raise DataUnavailableError("company")
         
         # Build analysis prompt with real data
         prompt = self._build_analysis_prompt_with_data(task, ticker, market_data, context)
@@ -261,10 +309,8 @@ Be data-driven, factual, and provide actionable insights."""
             return self._create_response(result_text)
             
         except Exception as e:
-            logger.error("Company agent execution failed", error=str(e), ticker=ticker)
-            return self._create_response(
-                f"Company analysis failed for {ticker}: {str(e)}"
-            )
+            logger.error("Company agent execution failed", error_type=type(e).__name__, ticker=ticker)
+            raise AgentExecutionError(f"Company analysis failed for {ticker}: {e}") from e
     
     async def _fetch_data_for_task(
         self,
@@ -361,6 +407,16 @@ Be data-driven, factual, and provide actionable insights."""
                 if any(word in task_lower for word in ["price", "stock", "quote", "market"]):
                     tools_to_call.add("get_stock_info")
 
+            planned_tools = set(context.get("planned_tools") or [])
+            if planned_tools:
+                if planned_tools - set(self.get_tools_info()):
+                    raise AgentExecutionError("The plan requested an unsupported company data tool")
+                tools_to_call = planned_tools
+                explicit_function_detected = True
+                default_inference_used = False
+            for tool in tools_to_call:
+                validate_tool_parameters(tool, context)
+
             logger.info(f"Tools to call based on task analysis: {tools_to_call}")
 
             with self._tracer.start_as_current_span("company_agent.fetch_data", kind=SpanKind.INTERNAL) as fetch_span:
@@ -385,9 +441,7 @@ Be data-driven, factual, and provide actionable insights."""
                         "get_recommendations",
                     }
                     if tools_to_call.intersection(mcp_tools):
-                        async with sse_client(self.mcp_server_url) as (read, write):
-                            async with ClientSession(read, write) as session:
-                                await session.initialize()
+                        async with self._yahoo_session(tools_to_call.intersection(mcp_tools)) as session:
 
                                 if "get_stock_info" in tools_to_call:
                                     with self._tool_span("mcp", "get_stock_info", ticker=ticker) as span:
@@ -395,19 +449,27 @@ Be data-driven, factual, and provide actionable insights."""
                                         span.set_attribute("maf.tool.ticker_missing", ticker is None)
                                         logger.info(f"Calling MCP tool: get_stock_info for {ticker}")
                                         result = await session.call_tool("get_stock_info", arguments={"ticker": ticker})
+                                        if getattr(result, "isError", False) or not result.content:
+                                            raise AgentExecutionError("Stock information is unavailable")
                                         raw_content = result.content[0].text if result.content else ""
                                         span.set_attribute("maf.tool.response_length", len(raw_content))
                                         stock_info_data = json.loads(raw_content) if raw_content else {}
+                                        if not isinstance(stock_info_data, dict) or stock_info_data.get("error"):
+                                            raise AgentExecutionError("Stock information is unavailable")
                                         span.set_attribute("maf.tool.response_keys", len(stock_info_data))
-                                        data["stock_info"] = {
-                                            "current_price": stock_info_data.get("currentPrice", "N/A"),
-                                            "market_cap": stock_info_data.get("marketCap", "N/A"),
-                                            "52_week_high": stock_info_data.get("fiftyTwoWeekHigh", "N/A"),
-                                            "52_week_low": stock_info_data.get("fiftyTwoWeekLow", "N/A"),
-                                            "pe_ratio": stock_info_data.get("trailingPE", "N/A"),
-                                            "forward_pe": stock_info_data.get("forwardPE", "N/A"),
-                                            "dividend_yield": stock_info_data.get("dividendYield", "N/A"),
+                                        fields = {
+                                            "current_price": "currentPrice", "market_cap": "marketCap",
+                                            "52_week_high": "fiftyTwoWeekHigh", "52_week_low": "fiftyTwoWeekLow",
+                                            "pe_ratio": "trailingPE", "forward_pe": "forwardPE",
+                                            "dividend_yield": "dividendYield",
                                         }
+                                        data["stock_info"] = {
+                                            key: stock_info_data[field]
+                                            for key, field in fields.items()
+                                            if stock_info_data.get(field) is not None
+                                        }
+                                        if not data["stock_info"]:
+                                            raise AgentExecutionError("Stock information is unavailable")
                                     executed_tools.add("get_stock_info")
 
                                 if "get_historical_stock_prices" in tools_to_call:
@@ -416,8 +478,14 @@ Be data-driven, factual, and provide actionable insights."""
                                         logger.info(f"Calling MCP tool: get_historical_stock_prices for {ticker}")
                                         result = await session.call_tool(
                                             "get_historical_stock_prices",
-                                            arguments={"ticker": ticker, "period": "1y", "interval": "1d"},
+                                            arguments={
+                                                "ticker": ticker,
+                                                "period": context.get("period", "1y"),
+                                                "interval": context.get("interval", "1d"),
+                                            },
                                         )
+                                        if getattr(result, "isError", False) or not result.content:
+                                            raise AgentExecutionError("Historical prices are unavailable")
                                         raw_content = result.content[0].text if result.content else "[]"
                                         hist_data = json.loads(raw_content)
                                         span.set_attribute("maf.tool.rows", len(hist_data))
@@ -432,10 +500,14 @@ Be data-driven, factual, and provide actionable insights."""
                                                 low_prices = [d.get("Low", 0) for d in hist_data]
 
                                                 data["stock_performance"] = {
-                                                    "1_year_return": f"{year_performance:.2f}%",
-                                                    "52_week_high": max(high_prices) if high_prices else "N/A",
-                                                    "52_week_low": min(low_prices) if low_prices else "N/A",
+                                                    "period": context.get("period", "1y"),
+                                                    "interval": context.get("interval", "1d"),
+                                                    "period_return": f"{year_performance:.2f}%",
+                                                    "period_high": max(high_prices) if high_prices else "N/A",
+                                                    "period_low": min(low_prices) if low_prices else "N/A",
                                                 }
+                                        if "stock_performance" not in data:
+                                            raise AgentExecutionError("Historical prices are unavailable")
                                     executed_tools.add("get_historical_stock_prices")
 
                                 if "get_yahoo_finance_news" in tools_to_call:
@@ -443,7 +515,11 @@ Be data-driven, factual, and provide actionable insights."""
                                         span.set_attribute("maf.tool.argument_keys", "ticker")
                                         logger.info(f"Calling MCP tool: get_yahoo_finance_news for {ticker}")
                                         result = await session.call_tool("get_yahoo_finance_news", arguments={"ticker": ticker})
+                                        if getattr(result, "isError", False) or not result.content:
+                                            raise AgentExecutionError("Company news is unavailable")
                                         news_text = result.content[0].text if result.content else ""
+                                        if not self._usable_yahoo_text(news_text):
+                                            raise AgentExecutionError("Company news is unavailable")
                                         span.set_attribute("maf.tool.response_length", len(news_text))
                                         data["company_news"] = news_text
                                     executed_tools.add("get_yahoo_finance_news")
@@ -454,18 +530,29 @@ Be data-driven, factual, and provide actionable insights."""
                                         logger.info(f"Calling MCP tool: get_recommendations for {ticker}")
                                         result = await session.call_tool(
                                             "get_recommendations",
-                                            arguments={"ticker": ticker, "recommendation_type": "recommendations"},
+                                            arguments={
+                                                "ticker": ticker,
+                                                "recommendation_type": context.get("recommendation_type", "recommendations"),
+                                            },
                                         )
+                                        if getattr(result, "isError", False) or not result.content:
+                                            raise AgentExecutionError("Analyst recommendations are unavailable")
                                         recommendation_text = result.content[0].text if result.content else ""
+                                        if not self._usable_yahoo_text(recommendation_text, require_rows=True):
+                                            raise AgentExecutionError("Analyst recommendations are unavailable")
                                         span.set_attribute("maf.tool.response_length", len(recommendation_text))
                                         data["analyst_recommendations"] = recommendation_text
                                     executed_tools.add("get_recommendations")
 
+                    if tools_to_call.intersection({"get_company_profile", "get_financial_metrics"}) and not self.fmp_utils:
+                        raise AgentExecutionError("The FMP data provider is not configured")
                     if self.fmp_utils:
                         if "get_company_profile" in tools_to_call:
                             with self._tool_span("fmp", "get_company_profile", ticker=ticker) as span:
                                 logger.info(f"Calling FMP: get_company_profile for {ticker}")
-                                profile = self.fmp_utils.get_company_profile(ticker)
+                                profile = await asyncio.to_thread(self.fmp_utils.get_company_profile, ticker)
+                                if not profile:
+                                    raise AgentExecutionError("Company profile is unavailable")
                                 span.set_attribute("maf.tool.response_has_data", bool(profile))
                                 data["company_profile"] = profile
                             executed_tools.add("get_company_profile")
@@ -473,7 +560,9 @@ Be data-driven, factual, and provide actionable insights."""
                         if "get_financial_metrics" in tools_to_call:
                             with self._tool_span("fmp", "get_financial_metrics", ticker=ticker) as span:
                                 logger.info(f"Calling FMP: get_financial_metrics for {ticker}")
-                                metrics_df = self.fmp_utils.get_financial_metrics(ticker, years=4)
+                                metrics_df = await asyncio.to_thread(
+                                    self.fmp_utils.get_financial_metrics, ticker, years=context.get("years", 4)
+                                )
                                 if metrics_df is not None and not metrics_df.empty:
                                     rows, cols = getattr(metrics_df, "shape", (0, 0))
                                     span.set_attribute("maf.tool.rows", rows)
@@ -482,6 +571,7 @@ Be data-driven, factual, and provide actionable insights."""
                                 else:
                                     span.set_attribute("maf.tool.rows", 0)
                                     span.set_attribute("maf.tool.columns", 0)
+                                    raise AgentExecutionError("Financial metrics are unavailable")
                             executed_tools.add("get_financial_metrics")
 
                     logger.info(
@@ -489,10 +579,14 @@ Be data-driven, factual, and provide actionable insights."""
                         tools_called=list(tools_to_call),
                         data_keys=list(data.keys()),
                     )
-                except Exception as inner_exc:
-                    fetch_span.record_exception(inner_exc)
+                except FMPProviderError as inner_exc:
+                    fetch_span.set_attribute("error.type", type(inner_exc).__name__)
                     fetch_span.set_attribute("maf.fetch.success", False)
-                    raise
+                    raise DataUnavailableError("company", inner_exc.status_code) from None
+                except Exception as inner_exc:
+                    fetch_span.set_attribute("error.type", type(inner_exc).__name__)
+                    fetch_span.set_attribute("maf.fetch.success", False)
+                    raise DataUnavailableError("company") from None
                 else:
                     fetch_span.set_attribute("maf.fetch.success", True)
                 finally:
@@ -504,9 +598,11 @@ Be data-driven, factual, and provide actionable insights."""
 
             return data
 
-        except Exception as e:
-            logger.error(f"Error fetching data for {ticker}", error=str(e), exc_info=True)
-            return data
+        except AgentExecutionError:
+            raise
+        except Exception as exc:
+            logger.warning("Company data unavailable", error_type=type(exc).__name__)
+            raise DataUnavailableError("company") from None
     
     def _build_analysis_prompt_with_data(
         self,
@@ -532,7 +628,11 @@ Be data-driven, factual, and provide actionable insights."""
             data_sections.append(f"### Stock Information:\n{market_data['stock_info']}")
         
         if 'financial_metrics' in market_data:
-            data_sections.append(f"### Financial Metrics (Last 4 Years):\n{market_data['financial_metrics']}")
+            data_sections.append(
+                f"### Financial Metrics (Last {context.get('years', 4)} Years):\n"
+                f"{market_data['financial_metrics']}\n"
+                "Revenue, EBITDA and net income are in millions of each period's reporting currency."
+            )
         
         if 'stock_performance' in market_data:
             data_sections.append(f"### Stock Performance:\n{market_data['stock_performance']}")
@@ -590,84 +690,9 @@ Include specific numbers and dates where available."""
         
         return prompt
     
-    async def _execute_llm(self, prompt: str, session_id: Optional[str] = None) -> str:
-        """Execute LLM call using agent_framework's AzureAIAgentClient."""
-        if not self.chat_client:
-            logger.warning("No chat client configured, returning simulated response")
-            return f"[Simulated Company Analysis]\n{prompt}"
-        
-        import time
-        start_time = time.time()
-
-        logger.info("Calling Azure AI via agent_framework", model=self.model, prompt_length=len(prompt), session_id=session_id)
-
-        # Use Microsoft Agent Framework's chat client
-        from agent_framework import ChatMessage, Role
-        
-        messages = [
-            ChatMessage(role=Role.SYSTEM, text=self.system_prompt),
-            ChatMessage(role=Role.USER, text=prompt)
-        ]
-        
-        response = await self.chat_client.get_response(
-            messages=messages,
-            max_tokens=2000,
-            store=True,
-            conversation_id=session_id,
-            metadata={"maf_agent": self.name},
-        )
-        
-        duration = time.time() - start_time
-        logger.info(
-            "Azure AI response received",
-            model=self.model,
-            duration_seconds=round(duration, 2),
-            response_length=len(response.text) if response.text else 0
-        )
-        
-        return response.text
     
-    def _extract_task(self, messages) -> str:
-        """Extract task from messages."""
-        if isinstance(messages, str):
-            return messages
-        if isinstance(messages, list) and messages:
-            last_msg = messages[-1]
-            if isinstance(last_msg, str):
-                return last_msg
-            if hasattr(last_msg, 'text'):
-                return last_msg.text
-        return "Perform comprehensive company analysis"
     
-    def _normalize_messages(self, messages):
-        """Normalize messages to a list of ChatMessage objects."""
-        if messages is None:
-            return []
-        
-        if isinstance(messages, str):
-            return [ChatMessage(role=Role.USER, contents=[TextContent(text=messages)])]
-        
-        if isinstance(messages, ChatMessage):
-            return [messages]
-        
-        if isinstance(messages, list):
-            normalized = []
-            for msg in messages:
-                if isinstance(msg, str):
-                    normalized.append(ChatMessage(role=Role.USER, contents=[TextContent(text=msg)]))
-                elif isinstance(msg, ChatMessage):
-                    normalized.append(msg)
-            return normalized
-        
-        return []
     
-    def _create_response(self, text: str) -> AgentRunResponse:
-        """Create agent response following MAF pattern."""
-        message = ChatMessage(
-            role=Role.ASSISTANT,
-            contents=[TextContent(text=text)]
-        )
-        return AgentRunResponse(messages=[message])
 
     @contextmanager
     def _tool_span(
@@ -693,57 +718,3 @@ Include specific numbers and dates where available."""
                 raise
             else:
                 span.set_attribute("maf.tool.success", True)
-    
-    async def run_stream(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AsyncIterable[AgentRunResponseUpdate]:
-        """
-        Execute the agent and yield streaming response updates (MAF required method).
-        
-        Args:
-            messages: The message(s) to process
-            thread: The conversation thread (optional)
-            **kwargs: Additional keyword arguments
-            
-        Yields:
-            AgentRunResponseUpdate objects containing chunks of the response
-        """
-        # For now, implement non-streaming version by yielding complete response
-    # Future: Implement true streaming with Azure AI streaming API
-        response = await self.run(messages, thread=thread, **kwargs)
-        
-        # Yield the complete response as a single update
-        for message in response.messages:
-            if message.contents:
-                for content in message.contents:
-                    if isinstance(content, TextContent):
-                        yield AgentRunResponseUpdate(
-                            contents=[content],
-                            role=Role.ASSISTANT
-                        )
-    
-    async def process(self, task: str, context: Dict[str, Any] = None, session_id: Optional[str] = None) -> str:
-        """Legacy method for YAML-based workflow compatibility."""
-        context = context or {}
-        logger.info(
-            "CompanyAgent.process() called",
-            task=task[:100] if task else "None",
-            context_keys=list(context.keys()),
-            ticker=context.get('ticker'),
-            session_id=session_id,
-            agent_name=self.name
-        )
-        
-        # Pass context via kwargs so run() can access it
-        response = await self.run(messages=task, thread=None, ticker=context.get('ticker'), context=context, session_id=session_id)
-        result = response.messages[-1].text if response.messages else ""
-        logger.info(
-            "CompanyAgent.process() completed",
-            result_length=len(result),
-            agent_name=self.name
-        )
-        return result

@@ -6,26 +6,22 @@ Integrates real data providers (FMP API) following MAF patterns.
 """
 
 import asyncio
+import re
 from typing import Any, Dict, List, Optional, AsyncIterable
 from datetime import datetime
 import structlog
 
 # Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentRunResponseUpdate, AgentThread
+from agent_framework import AgentResponse, AgentResponseUpdate, AgentSession, Content, Message
+from .base import AgentExecutionError, DataUnavailableError, SpecialistAgent
 
-# Import data providers
-import sys
-from pathlib import Path
-bridge_dir = Path(__file__).parent.parent
-if str(bridge_dir) not in sys.path:
-    sys.path.insert(0, str(bridge_dir))
-
-from helpers.fmputils import FMPUtils
+from ..helpers.fmputils import FMPProviderError, FMPUtils
+from ..analytics import periods_from_fmp, render_scorecard_markdown
 
 logger = structlog.get_logger(__name__)
 
 
-class FundamentalsAgent(BaseAgent):
+class FundamentalsAgent(SpecialistAgent):
     """
     Fundamental Analysis Agent - Financial metrics and ratios specialist.
     
@@ -40,32 +36,33 @@ class FundamentalsAgent(BaseAgent):
     Based on finagentsk FundamentalAnalysisAgent definition.
     """
     
-    SYSTEM_PROMPT = """You are a Fundamental Analysis Agent specialized in analyzing 
-financial statements and computing key financial ratios.
+    SYSTEM_PROMPT = """You are a Fundamental Analysis Agent that EXPLAINS pre-computed financial statistics.
 
 IMPORTANT: Always use the current date provided in prompts when discussing recent data or trends.
 
-Your responsibilities:
-1. Retrieve and analyze 3-5 years of fundamental data (cash flow, income, balance sheet)
-2. Compute key financial ratios:
-   - Profitability: ROE, ROA, Net Margin, Gross Margin
-   - Efficiency: Asset Turnover, Inventory Turnover
-   - Leverage: Debt-to-Equity, Interest Coverage
-   - Liquidity: Current Ratio, Quick Ratio
-3. Calculate financial health scores:
-   - Altman Z-Score (bankruptcy prediction)
-   - Piotroski F-Score (financial strength 0-9)
-4. Identify trends in financial performance
-5. Provide investment-grade fundamental assessment
+<<PROTECTED:DISCLOSURE-ABSTENTION BEGIN>>
+Rules (non-negotiable):
+1. All ratios, the Piotroski F-Score and the Altman score in the prompt were computed deterministically in
+   Python from the cited statements. Quote them exactly; NEVER recompute, adjust, re-derive or add figures.
+2. Do not issue Buy/Hold/Sell calls, price targets, or promises of future returns. Present evidence-attributed
+   strengths, concerns and uncertainty instead.
+3. If the prompt says a score is unavailable or suppressed (for example Altman Z for financials and REITs),
+   say so and explain the caveat; do not estimate it.
+4. If data is missing, state what is missing rather than inferring it.
+5. This is informational analysis, not personalised investment advice.
+<<PROTECTED:DISCLOSURE-ABSTENTION END>>
 
-Be quantitative, use specific numbers, and highlight trends and anomalies."""
+Your responsibilities:
+1. Describe 3-5 years of trends in the supplied statements and ratios.
+2. Explain what the supplied Piotroski/Altman results mean and their limits.
+3. Identify strengths, weaknesses and anomalies, each tied to a number shown in the prompt."""
 
     def __init__(
         self,
         name: str = "FundamentalsAgent",
         description: str = "Fundamental analysis and financial ratios specialist",
         chat_client: Any = None,  # Changed from azure_client to chat_client
-        model: str = "gpt-4o",
+        model: Optional[str] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         fmp_api_key: Optional[str] = None
     ):
@@ -93,17 +90,18 @@ Be quantitative, use specific numbers, and highlight trends and anomalies."""
             "analyze_financial_trends"
         ]
     
-    async def run(
+    async def _run_impl(
         self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
+        messages: str | Message | list[str] | list[Message] | None = None,
         *,
-        thread: AgentThread | None = None,
+        stream: bool = False,
+        session: AgentSession | None = None,
         **kwargs: Any
-    ) -> AgentRunResponse:
+    ) -> AgentResponse:
         """Execute fundamental analysis (MAF required method)."""
         normalized_messages = self._normalize_messages(messages)
         if not normalized_messages:
-            return AgentRunResponse(messages=[ChatMessage(role=Role.ASSISTANT, contents=[TextContent(text="Hello! I'm a fundamentals agent.")])])
+            return AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text(text="Hello! I'm a fundamentals agent.")])])
         
         context = kwargs.get("context", {})
         ticker = context.get("ticker", kwargs.get("ticker"))
@@ -114,15 +112,20 @@ Be quantitative, use specific numbers, and highlight trends and anomalies."""
         
         logger.info(
             "FundamentalsAgent starting",
-            task=task,
+            task_length=len(task),
             ticker=ticker,
             years=years,
             context_keys=list(context.keys())
         )
         
-        # Fetch real fundamental data from FMP
+        # Fetch real fundamental data from FMP (raises on transport failure)
         logger.info(f"Fetching fundamental data from FMP for {ticker}")
         fundamental_data = await self._fetch_fundamental_data(ticker, years)
+
+        # COND-RAI-04: scores are computed in Python; abstain (no LLM call) without statement data.
+        periods = fundamental_data.get("periods") or []
+        if not periods:
+            raise DataUnavailableError("fundamentals")
         
         # Build analysis prompt with real data
         prompt = self._build_analysis_prompt_with_data(task, ticker, years, fundamental_data, context)
@@ -136,8 +139,7 @@ Be quantitative, use specific numbers, and highlight trends and anomalies."""
             ticker=ticker,
             prompt_length=len(prompt),
             has_metrics=has_metrics,
-            has_ratings=bool(fundamental_data.get("ratings")),
-            has_scores=bool(fundamental_data.get("financial_scores"))
+            periods=len(periods),
         )
         
         try:
@@ -172,25 +174,15 @@ Be quantitative, use specific numbers, and highlight trends and anomalies."""
             })
             context["artifacts"] = artifacts
             
-            return AgentRunResponse(
-                messages=[ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text=result_text)]
-                )]
-            )
+            return self._create_response(result_text)
             
         except Exception as e:
             logger.error(
                 f"FundamentalsAgent error analyzing {ticker}",
-                error=str(e),
+                error_type=type(e).__name__,
                 ticker=ticker
             )
-            return AgentRunResponse(
-                messages=[ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text=f"Error analyzing fundamentals for {ticker}: {str(e)}")]
-                )]
-            )
+            raise AgentExecutionError(f"Fundamental analysis failed for {ticker}: {e}") from e
     
     async def _fetch_fundamental_data(
         self,
@@ -211,52 +203,54 @@ Be quantitative, use specific numbers, and highlight trends and anomalies."""
             Dictionary with financial metrics, ratings, and scores
         """
         if not self.fmp_utils:
-            logger.warning("FMPUtils not initialized, returning empty data")
-            return {
-                "financial_metrics": None,
-                "ratings": {},
-                "financial_scores": [],
-                "fetched_at": datetime.now().isoformat()
-            }
-        
+            raise DataUnavailableError("fundamentals")
+
+        logger.info(f"Fetching fundamental data from FMP for {ticker} ({years} years)")
         try:
-            logger.info(f"Fetching fundamental data from FMP for {ticker} ({years} years)")
-            
-            # Fetch all fundamental data
-            financial_metrics = self.fmp_utils.get_financial_metrics(ticker, years)
-            ratings = self.fmp_utils.get_ratings(ticker)
-            financial_scores = self.fmp_utils.get_financial_scores(ticker)
-            
-            logger.info(
-                f"Fundamental data fetched successfully",
-                ticker=ticker,
-                has_metrics=not financial_metrics.empty if hasattr(financial_metrics, 'empty') else False,
-                has_ratings=bool(isinstance(ratings, dict) and 'error' not in ratings),
-                num_scores=len(financial_scores) if financial_scores is not None else 0
-            )
-            
-            return {
-                "financial_metrics": financial_metrics,
-                "ratings": ratings,
-                "financial_scores": financial_scores,
-                "fetched_at": datetime.now().isoformat(),
-                "source": "FMP API"
-            }
-            
-        except Exception as e:
-            logger.error(
-                f"Error fetching fundamental data for {ticker}",
-                error=str(e),
-                ticker=ticker
-            )
-            return {
-                "financial_metrics": None,
-                "ratings": {},
-                "financial_scores": [],
-                "error": str(e),
-                "fetched_at": datetime.now().isoformat()
-            }
-    
+            statements = await asyncio.to_thread(self.fmp_utils.get_statements, ticker, years)
+            financial_metrics = await asyncio.to_thread(self.fmp_utils.get_financial_metrics, ticker, years)
+        except FMPProviderError as exc:
+            raise DataUnavailableError("fundamentals", exc.status_code) from None
+        except Exception:
+            raise DataUnavailableError("fundamentals") from None
+
+        currencies: dict[str, set[str]] = {}
+        for rows in (statements.get("income"), statements.get("balance"), statements.get("cash_flow")):
+            for row in rows or []:
+                date = str(row.get("date") or "")
+                if not date:
+                    continue
+                currency = str(row.get("reportedCurrency") or "").upper()
+                if not re.fullmatch(r"[A-Z]{3}", currency):
+                    raise DataUnavailableError("fundamentals")
+                currencies.setdefault(date, set()).add(currency)
+        if any(len(values) != 1 for values in currencies.values()):
+            raise DataUnavailableError("fundamentals")
+        currency_by_date = {date: next(iter(values)) for date, values in currencies.items()}
+        latest_currency = currency_by_date.get(max(currency_by_date)) if currency_by_date else None
+        market_cap_currency = str(statements.get("market_cap_currency") or "").upper()
+        market_cap = statements.get("market_cap") if latest_currency == market_cap_currency else None
+
+        periods = periods_from_fmp(
+            statements.get("income"),
+            statements.get("balance"),
+            statements.get("cash_flow"),
+            market_cap=market_cap,
+        )
+        return {
+            "financial_metrics": financial_metrics,
+            "periods": periods,
+            "sector": statements.get("sector"),
+            "industry": statements.get("industry"),
+            "sic_code": statements.get("sic_code"),
+            "reporting_currencies": currency_by_date,
+            "market_cap_currency_mismatch": bool(
+                statements.get("market_cap") is not None and market_cap is None
+            ),
+            "fetched_at": datetime.now().isoformat(),
+            "source": "FMP API",
+        }
+
     def _build_analysis_prompt_with_data(
         self,
         task: str,
@@ -279,8 +273,9 @@ Be quantitative, use specific numbers, and highlight trends and anomalies."""
             Formatted prompt with fundamental data
         """
         financial_metrics = fundamental_data.get("financial_metrics")
-        ratings = fundamental_data.get("ratings", {})
-        financial_scores = fundamental_data.get("financial_scores", [])
+        currencies = fundamental_data.get("reporting_currencies") or {}
+        currency_note = ", ".join(f"{date}: {currency}" for date, currency in sorted(currencies.items(), reverse=True))
+        currency_note = currency_note or "not supplied"
         
         # Get current date for temporal context
         current_date = datetime.utcnow().strftime("%B %d, %Y")
@@ -312,7 +307,8 @@ Data Source: {fundamental_data.get('source', 'FMP API')}
             prompt += f"""## Financial Metrics ({years}-Year History)
 {metrics_table}
 
-Note: Revenue, EBITDA, Net Income in millions USD
+Note: Revenue, EBITDA, and Net Income are in millions of each period's reporting currency.
+Reporting currencies: {currency_note}
 
 """
         else:
@@ -321,110 +317,29 @@ No financial metrics data available for {ticker}.
 
 """
         
-        # Add ratings if available
-        if ratings is not None and isinstance(ratings, dict) and 'error' not in ratings:
-            prompt += f"""## Analyst Ratings & Recommendations
-- Overall Rating: {ratings.get('rating', 'N/A')} (Score: {ratings.get('ratingScore', 0)}/5)
-- Recommendation: {ratings.get('ratingRecommendation', 'N/A')}
-- DCF Analysis: {ratings.get('ratingDetailsDCFRecommendation', 'N/A')} (Score: {ratings.get('ratingDetailsDCFScore', 0)})
-- ROE Analysis: {ratings.get('ratingDetailsROERecommendation', 'N/A')} (Score: {ratings.get('ratingDetailsROEScore', 0)})
-- ROA Analysis: {ratings.get('ratingDetailsROARecommendation', 'N/A')} (Score: {ratings.get('ratingDetailsROAScore', 0)})
-- Debt/Equity: {ratings.get('ratingDetailsDERecommendation', 'N/A')} (Score: {ratings.get('ratingDetailsDEScore', 0)})
-- P/E Ratio: {ratings.get('ratingDetailsPERecommendation', 'N/A')} (Score: {ratings.get('ratingDetailsPEScore', 0)})
-- P/B Ratio: {ratings.get('ratingDetailsPBRecommendation', 'N/A')} (Score: {ratings.get('ratingDetailsPBScore', 0)})
-- Last Updated: {ratings.get('date', 'N/A')}
-
-"""
-        
-        # Add financial scores if available
-        if financial_scores is not None and len(financial_scores) > 0:
-            prompt += f"""## Financial Health Scores
-
-"""
-            for score in financial_scores[:3]:  # Show most recent 3 years
-                prompt += f"""### {score.get('date', 'N/A')}
-- **Altman Z-Score**: {score.get('altmanZScore', 'N/A')} (>2.99=Safe, 1.81-2.99=Grey, <1.81=Distress)
-- **Piotroski F-Score**: {score.get('piotroskiScore', 'N/A')}/9 (0-3=Poor, 4-6=Average, 7-9=Strong)
-- Working Capital: ${score.get('workingCapital', 0):,.0f}
-- Total Assets: ${score.get('totalAssets', 0):,.0f}
-- Market Cap: ${score.get('marketCap', 0):,.0f}
-- EBIT: ${score.get('ebit', 0):,.0f}
-
-"""
-        
-        prompt += f"""---
-
-Based on the REAL financial data above, please provide a comprehensive fundamental analysis addressing the user's task.
-
-Your analysis should include:
-
-1. **Financial Performance Trends**
-   - Revenue growth trajectory
-   - Profitability trends (margins, EPS growth)
-   - Key metric evolution over {years} years
-
-2. **Financial Health Assessment**
-   - Altman Z-Score interpretation (bankruptcy risk)
-   - Piotroski F-Score analysis (financial strength)
-   - Overall financial stability
-
-3. **Valuation Analysis**
-   - P/E ratio trends and comparison
-   - P/B ratio assessment
-   - DCF-based valuation perspective from ratings
-
-4. **Profitability Ratios**
-   - ROE, ROA trends
-   - Gross margin and net margin analysis
-   - Efficiency in capital deployment
-
-5. **Investment Recommendation**
-   - Fundamental strengths
-   - Fundamental weaknesses or concerns
-   - Overall assessment based on real data
-
-Be specific with numbers from the data above. Identify trends, anomalies, and provide actionable insights.
-"""
-        
-        return prompt
-    
-    async def _execute_llm(self, prompt: str, session_id: Optional[str] = None) -> str:
-        """Execute LLM call using agent_framework's AzureAIAgentClient."""
-        if not self.chat_client:
-            return f"[Simulated Fundamental Analysis]\n{prompt}"
-        
-        from agent_framework import ChatMessage, Role
-        
-        messages = [
-            ChatMessage(role=Role.SYSTEM, text=self.system_prompt),
-            ChatMessage(role=Role.USER, text=prompt)
-        ]
-        
-        response = await self.chat_client.get_response(
-            messages=messages,
-            max_tokens=2000,
-            store=True,
-            conversation_id=session_id,
-            metadata={"maf_agent": self.name},
+        # COND-RAI-04: deterministic, source-attributed scorecard (the LLM only explains it)
+        prompt += render_scorecard_markdown(
+            ticker,
+            fundamental_data.get("periods") or [],
+            sector=fundamental_data.get("sector"),
+            industry=fundamental_data.get("industry"),
+            sic_code=fundamental_data.get("sic_code"),
+            source=fundamental_data.get("source", "FMP API"),
         )
-        
-        return response.text
-    
-    def _create_response(self, text: str) -> AgentRunResponse:
-        """Create agent response following MAF pattern."""
-        return AgentRunResponse(messages=[ChatMessage(role=Role.ASSISTANT, contents=[TextContent(text=text)])])
-    
-    async def run_stream(self, messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None, *, thread: AgentThread | None = None, **kwargs: Any) -> AsyncIterable[AgentRunResponseUpdate]:
-        """Execute and yield streaming response (MAF required method)."""
-        response = await self.run(messages, thread=thread, **kwargs)
-        for message in response.messages:
-            if message.contents:
-                for content in message.contents:
-                    if isinstance(content, TextContent):
-                        yield AgentRunResponseUpdate(contents=[content], role=Role.ASSISTANT)
-    
-    async def process(self, task: str, context: Dict[str, Any] = None, session_id: Optional[str] = None) -> str:
-        """Legacy method for YAML workflow compatibility."""
-        context = context or {}
-        response = await self.run(messages=task, thread=None, ticker=context.get('ticker'), context=context, session_id=session_id)
-        return response.messages[-1].text if response.messages else ""
+        if fundamental_data.get("market_cap_currency_mismatch"):
+            prompt += "\nMarket capitalization was excluded because its currency could not be verified to match the statements.\n"
+        prompt += f"""
+
+---
+
+Using ONLY the data and pre-computed scores above, explain the company's fundamentals for the user's task.
+Do not recompute or alter any number. Do not give Buy/Hold/Sell calls or price targets.
+
+1. **Financial Performance Trends** - revenue, margins and EPS across the {years}-year history shown.
+2. **Financial Health** - explain the supplied Piotroski F-Score and Altman result (or the stated suppression/unavailability).
+3. **Profitability and Efficiency** - ROE, ROA, margins and asset turnover as shown in the scorecard.
+4. **Evidence-attributed strengths and concerns** - each point must cite a figure above; state uncertainty and data gaps.
+5. **Limitations** - historical statements only; not investment advice.
+"""
+
+        return prompt

@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import type { Plan, ChatConfirmRequest } from '../lib/api';
+import { apiErrorMessage } from '../lib/api';
+import type { ChatInjectionOutcome } from './chatTypes';
 
 interface PlanPreviewProps {
   plan: Plan;
-  onContinue: () => Promise<void> | void;
-  onModify: (patches: ChatConfirmRequest['steps']) => Promise<void> | void;
-  onInject: (taskDescription: string) => Promise<void>;
+  onContinue: () => Promise<boolean>;
+  onModify: (patches: ChatConfirmRequest['steps']) => Promise<boolean>;
+  onInject: (taskDescription: string) => Promise<ChatInjectionOutcome>;
   isSubmitting: boolean;
   isInjecting: boolean;
 }
@@ -31,12 +33,15 @@ export function PlanPreview({ plan, onContinue, onModify, onInject, isSubmitting
     setInjectError(null);
     setInjectSuccess(null);
     try {
-      await onInject(trimmed);
+      const result = await onInject(trimmed);
+      if (result.status !== 'confirmed') {
+        setInjectError(result.message);
+        return;
+      }
       setDraftTask('');
-      setInjectSuccess('Task added to the plan. Regenerated steps are displayed above.');
+      setInjectSuccess(result.message);
     } catch (error) {
-      console.error('Failed to inject task', error);
-      setInjectError('Unable to add task. Please try again.');
+      setInjectError(apiErrorMessage(error, 'Unable to add task. Please try again.'));
     }
   };
 
@@ -51,18 +56,42 @@ export function PlanPreview({ plan, onContinue, onModify, onInject, isSubmitting
       </header>
 
       <div className="space-y-3">
-        {editableSteps.map(step => (
+        {editableSteps.map((step, index) => (
           <div key={step.id} className="rounded-xl border border-slate-800 bg-slate-950 p-4">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Step {(step.order ?? 0) + 1}</span>
+              <span>Step {step.order ?? index + 1}</span>
               <span>{step.agent}</span>
             </div>
             <textarea
               className="mt-3 w-full rounded border border-slate-800 bg-slate-900 p-3 text-sm text-white focus:border-primary-500 focus:outline-none"
               rows={3}
-              defaultValue={step.action}
-              onChange={event => setEdits(prev => ({ ...prev, [step.id]: event.target.value }))}
+              value={edits[step.id] ?? step.action}
+              onChange={event => setEdits(prev => {
+                const next = { ...prev };
+                if (event.target.value === step.action) delete next[step.id];
+                else next[step.id] = event.target.value;
+                return next;
+              })}
             />
+            {step.tools && step.tools.length > 0 && (
+              <p className="mt-2 text-xs text-slate-400">Tools: {step.tools.join(', ')}</p>
+            )}
+            {step.parameters && Object.keys(step.parameters).length > 0 && (
+              <p className="mt-1 break-all text-xs text-slate-400">
+                Parameters: {JSON.stringify(step.parameters)}
+              </p>
+            )}
+            {step.dependencies && step.dependencies.length > 0 && (
+              <p className="mt-1 text-xs text-slate-400">
+                Dependencies: {step.dependencies.map(id => {
+                  const dependency = plan.steps.find(candidate => candidate.id === id);
+                  return dependency ? dependency.action : 'Unavailable step';
+                }).join('; ')}
+              </p>
+            )}
+            {step.required_artifacts && step.required_artifacts.length > 0 && (
+              <p className="mt-1 text-xs text-slate-400">Required artifacts: {step.required_artifacts.join(', ')}</p>
+            )}
           </div>
         ))}
 
@@ -82,8 +111,8 @@ export function PlanPreview({ plan, onContinue, onModify, onInject, isSubmitting
             onChange={event => setDraftTask(event.target.value)}
             disabled={isInjecting}
           />
-          {injectError && <p className="text-xs text-red-400">{injectError}</p>}
-          {injectSuccess && <p className="text-xs text-emerald-300">{injectSuccess}</p>}
+          {injectError && <p role="alert" className="text-xs text-red-400">{injectError}</p>}
+          {injectSuccess && <p role="status" className="text-xs text-emerald-300">{injectSuccess}</p>}
           <div className="flex items-center justify-end">
             <button
               type="button"
@@ -101,19 +130,20 @@ export function PlanPreview({ plan, onContinue, onModify, onInject, isSubmitting
         <button
           type="button"
           onClick={() => onContinue()}
-          disabled={isSubmitting || isInjecting}
+          disabled={isSubmitting || isInjecting || patches.length > 0}
           className="inline-flex w-full items-center justify-center gap-2 rounded bg-primary-500 px-4 py-3 text-sm font-semibold text-white transition hover:bg-primary-400 disabled:opacity-50"
         >
           Run autonomously
         </button>
         <button
           type="button"
-          onClick={() => onModify(patches)}
-          disabled={isSubmitting || isInjecting}
+          onClick={async () => { if (await onModify(patches)) setEdits({}); }}
+          disabled={isSubmitting || isInjecting || patches.length === 0}
           className="inline-flex w-full items-center justify-center gap-2 rounded border border-slate-700 px-4 py-3 text-sm font-semibold text-slate-200 transition hover:border-primary-400 hover:text-primary-300 disabled:opacity-50"
         >
           Save modifications
         </button>
+        {patches.length > 0 && <p className="text-xs text-amber-300">Save and review changes before running.</p>}
       </div>
     </div>
   );

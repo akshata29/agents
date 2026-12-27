@@ -177,16 +177,16 @@ export default function WorkflowVisualization({ workflow }: WorkflowVisualizatio
             >
               <div className="flex items-center space-x-3 mb-3">
                 <FileText className="w-6 h-6 text-primary-400" />
-                <h3 className="font-bold text-white">Workflow Engine</h3>
+                <h3 className="font-bold text-white">Research Workflow</h3>
               </div>
               <p className="text-sm text-slate-300 mb-3">
-                Declarative YAML-based configuration
+                Agent graph with parallel research areas
               </p>
               <ul className="text-xs text-slate-400 space-y-1">
-                <li>• No code required</li>
-                <li>• Easy to modify</li>
-                <li>• YAML workflow file</li>
+                <li>• Planner, researchers, synthesizer</li>
+                <li>• Parallel research areas</li>
                 <li>• Task dependencies</li>
+                <li>• Source-linked report</li>
               </ul>
             </button>
 
@@ -251,7 +251,7 @@ export default function WorkflowVisualization({ workflow }: WorkflowVisualizatio
                 <div>
                   <h2 className="text-xl font-bold text-white flex items-center space-x-2">
                     <FileText className="w-5 h-5" />
-                    <span>YAML Workflow: {workflow.name}</span>
+                    <span>Workflow: {workflow.name}</span>
                     <span className="text-sm font-normal text-slate-400">v{workflow.version}</span>
                   </h2>
                   <p className="text-sm text-slate-400 mt-1">{workflow.description}</p>
@@ -267,12 +267,14 @@ export default function WorkflowVisualization({ workflow }: WorkflowVisualizatio
                     </div>
                     <div className="text-xs text-slate-500">Max Parallel</div>
                   </div>
-                  <div className="text-center">
-                    <div className="text-2xl font-bold text-primary-400">
-                      {Math.round(workflow.timeout / 60)}m
+                  {workflow.timeout > 0 && (
+                    <div className="text-center">
+                      <div className="text-2xl font-bold text-primary-400">
+                        {Math.round(workflow.timeout / 60)}m
+                      </div>
+                      <div className="text-xs text-slate-500">Timeout</div>
                     </div>
-                    <div className="text-xs text-slate-500">Timeout</div>
-                  </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -377,7 +379,7 @@ export default function WorkflowVisualization({ workflow }: WorkflowVisualizatio
         </div>
       )}
 
-      {/* YAML Workflow Graph (only show for workflow mode) */}
+      {/* Workflow graph (shown for the workflow mode) */}
       {selectedMode === 'workflow' && (
         <>
           {/* Workflow Graph */}
@@ -385,10 +387,10 @@ export default function WorkflowVisualization({ workflow }: WorkflowVisualizatio
             <div className="card-header">
               <h3 className="text-lg font-bold text-white flex items-center space-x-2">
                 <GitBranch className="w-5 h-5" />
-                <span>YAML Task Flow Visualization</span>
+                <span>Task Flow Visualization</span>
               </h3>
               <p className="text-sm text-slate-400 mt-1">
-                Visual representation of tasks defined in deep_research.yaml
+                Visual representation of the research graph tasks and their dependencies
               </p>
             </div>
         <div className="card-body p-0">
@@ -474,9 +476,11 @@ export default function WorkflowVisualization({ workflow }: WorkflowVisualizatio
                         Depends: {task.depends_on.length}
                       </span>
                     )}
-                    <span className="px-2 py-1 bg-slate-600 text-slate-300 rounded">
-                      Timeout: {task.timeout}s
-                    </span>
+                    {task.timeout > 0 && (
+                      <span className="px-2 py-1 bg-slate-600 text-slate-300 rounded">
+                        Timeout: {task.timeout}s
+                      </span>
+                    )}
                   </div>
                 </div>
               ))}

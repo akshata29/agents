@@ -4,12 +4,14 @@ Task orchestration data models for finagent_dynamic_app.
 These models support the Group Chat pattern, Planner Agent, and Hand-off workflow
 inspired by finagentsk while using the Microsoft Agent Framework.
 """
+import hashlib
+import json
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 
 # ============================================================================
@@ -112,6 +114,7 @@ class Plan(BaseDataModel):
     initial_goal: str
     summary: Optional[str] = None
     overall_status: PlanStatus = PlanStatus.IN_PROGRESS
+    revision: int = 0
     
     # Human interaction
     human_clarification_request: Optional[str] = None
@@ -141,9 +144,11 @@ class Step(BaseDataModel):
     action: str  # What the agent should do
     agent: AgentType  # Which agent is responsible
     status: StepStatus = StepStatus.PLANNED
+    revision: int = 0
     
     # Execution results
     agent_reply: Optional[str] = None
+    result_message_id: Optional[str] = None
     error_message: Optional[str] = None
     
     # Human feedback
@@ -161,6 +166,28 @@ class Step(BaseDataModel):
     dependencies: List[str] = Field(default_factory=list)  # List of step IDs that must complete first
     required_artifacts: List[str] = Field(default_factory=list)  # Types of artifacts needed (e.g., "news", "recommendations")
     tools: List[str] = Field(default_factory=list)  # Specific tools/functions to call
+    parameters: Dict[str, Any] = Field(default_factory=dict)
+
+    @computed_field
+    @property
+    def approval_hash(self) -> str:
+        """Bind an approval to the exact persisted step and its owning session."""
+        payload = {
+            "id": self.id,
+            "session_id": self.session_id,
+            "plan_id": self.plan_id,
+            "user_id": self.user_id,
+            "action": self.action,
+            "agent": self.agent.value,
+            "order": self.order,
+            "tools": self.tools,
+            "dependencies": self.dependencies,
+            "required_artifacts": self.required_artifacts,
+            "parameters": self.parameters,
+            "human_feedback": self.human_feedback,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
 
 class AgentMessage(BaseDataModel):
@@ -210,6 +237,16 @@ class HumanFeedback(BaseModel):
     approved: bool
     human_feedback: Optional[str] = None
     updated_action: Optional[str] = None
+    approval_hash: Optional[str] = None
+
+
+class PlanApprovalFeedback(BaseModel):
+    """A decision bound to the exact plan and steps shown to the user."""
+
+    plan_id: str
+    session_id: str
+    approved: bool
+    approval_hash: str
 
 
 class HumanClarification(BaseModel):
@@ -288,6 +325,7 @@ class PlanWithSteps(BaseModel):
     initial_goal: str
     summary: Optional[str]
     overall_status: PlanStatus
+    revision: int = 0
     human_clarification_request: Optional[str]
     human_clarification_response: Optional[str]
     total_steps: int
@@ -305,6 +343,32 @@ class PlanWithSteps(BaseModel):
     # Computed fields
     steps_requiring_approval: int = 0
     completed: int = 0
+    plan_approved: bool = False
+    plan_approver: Optional[str] = None
+
+    @computed_field
+    @property
+    def plan_approval_hash(self) -> str:
+        return plan_approval_digest(self, self.steps)
+
+
+def plan_approval_digest(plan: Plan | PlanWithSteps, steps: List[Step]) -> str:
+    """Bind the plan decision to its persisted content and reviewed step hashes."""
+    payload = {
+        "id": plan.id,
+        "session_id": plan.session_id,
+        "user_id": plan.user_id,
+        "initial_goal": plan.initial_goal,
+        "summary": plan.summary,
+        "ticker": plan.ticker,
+        "scope": plan.scope,
+        "steps": [
+            {"id": step.id, "approval_hash": step.approval_hash}
+            for step in sorted(steps, key=lambda value: (value.order or 0, value.id))
+        ],
+    }
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
 
 
 class TaskListItem(BaseModel):

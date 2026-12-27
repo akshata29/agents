@@ -1,476 +1,75 @@
-"""
-Investment Summarization Agent
+"""Investment summarization agent (GA Microsoft Agent Framework, P02-T04).
 
-Creates comprehensive summaries of investment advisor-client sessions with
-action items, decisions, and persona-based views.
-MAF-compatible agent implementation.
+Persona-based session summaries and action-item extraction over **redacted** transcript segments only
+(:class:`~app.privacy.redacted.RedactedSegment`; a plain ``str`` / raw dict raises ``RawTextRejected`` before any model
+call). Output contracts are preserved, with these deliberate privacy/RAI changes:
+
+* ``risk_tolerance_assessment`` (a model-inferred risk tolerance) is replaced by ``risk_tolerance_discussion``: what was
+  *said* about risk, never an assessment. The advisor-confirmed structured profile is the only source of risk tolerance.
+* Sentiment is optional advisor-coaching context; it is never used to assess suitability.
+* AI-drafted recommendations are only included when explicitly marked ``release_status == "approved"``. Until the
+  durable approval workflow exists (P03) nothing is approved, so drafts never flow into a summary.
+* Every summary is labelled ``ai_generated`` / ``human_review_required``; ``client_summary`` is a *draft for the advisor*.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
-from typing import Dict, Any, List, Optional, Literal, AsyncIterable
-from datetime import datetime
-from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
 import structlog
+from accelerator_common.foundry import ModelRole
 
-# Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentRunResponseUpdate, AgentThread
-
-from openai import AsyncAzureOpenAI
-
-from ..models.task_models import (
-    SessionSummary
+from ..llm import JSON_OBJECT_FORMAT, AdvisorLLM
+from ..privacy.redacted import RedactedSegment, join_segments, require_redacted_segments
+from .common import (
+    REDACTION_NOTICE,
+    as_dict,
+    as_list,
+    clamp,
+    enum_or,
+    fit_segments,
+    sanitize_context,
+    short_str,
+    utc_now_iso,
+    wrap_transcript,
 )
 
 logger = structlog.get_logger(__name__)
 
+SUMMARY_TYPES = ["brief", "detailed", "comprehensive"]
+PERSONAS = ["advisor", "compliance", "client", "general"]
+_RESPONSIBLE = {"advisor", "client", "both"}
+_PRIORITY = {"high", "medium", "low"}
+_STATUS = {"accepted", "considering", "declined", "deferred"}
+_TRAJECTORY = {"improving", "declining", "stable"}
+_MAX_TRANSCRIPT_CHARS = 150_000
+_LIST_LIMIT = 20
 
-class InvestmentSummarizationAgent(BaseAgent):
-    """
-    MAF-compatible agent for investment session summarization.
-    
-    Capabilities:
-    - Session-wide conversation summarization
-    - Action item extraction
-    - Key decisions and commitments tracking
-    - Persona-based summaries (advisor, compliance, client)
-    - Integration with sentiment and recommendation data
-    - Follow-up recommendations
-    """
-    
-    def __init__(self, settings, name: str = "investment_summarization", description: str = "Creates comprehensive investment session summaries"):
-        """Initialize the investment summarization agent."""
-        super().__init__(name=name, description=description)
-        
-        self.app_settings = settings
-        
-        # Initialize Azure OpenAI client
-        self.client = AsyncAzureOpenAI(
-            api_key=settings.AZURE_OPENAI_API_KEY,
-            api_version=settings.AZURE_OPENAI_API_VERSION,
-            azure_endpoint=settings.AZURE_OPENAI_ENDPOINT
-        )
-        self.deployment = settings.AZURE_OPENAI_DEPLOYMENT
-        
-        # Summary types
-        self.summary_types = ["brief", "detailed", "comprehensive"]
-        
-        # Personas
-        self.personas = ["advisor", "compliance", "client", "general"]
-        
-        logger.info(
-            f"Initialized {self.name}",
-            summary_types=len(self.summary_types),
-            personas=len(self.personas)
-        )
-    
-    @property
-    def capabilities(self) -> List[str]:
-        """Agent capabilities."""
-        return [
-            "session_summarization",
-            "action_item_extraction",
-            "decision_tracking",
-            "commitment_tracking",
-            "persona_based_summaries",
-            "follow_up_recommendations"
-        ]
-    
-    async def run(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AgentRunResponse:
-        """Execute the agent - REQUIRED by MAF."""
-        try:
-            # Extract context from kwargs
-            session_id = kwargs.get("session_id")
-            transcript_segments = kwargs.get("transcript_segments", [])
-            sentiment_data = kwargs.get("sentiment_data")
-            recommendations = kwargs.get("recommendations")
-            summary_type = kwargs.get("summary_type", "detailed")
-            persona = kwargs.get("persona", "advisor")
-            
-            if not transcript_segments:
-                return AgentRunResponse(
-                    messages=[ChatMessage(
-                        role=Role.ASSISTANT,
-                        contents=[TextContent(text="Error: No transcript segments provided")]
-                    )]
-                )
-            
-            # Generate summary
-            result = await self.generate_session_summary(
-                transcript_segments=transcript_segments,
-                sentiment_data=sentiment_data,
-                recommendations=recommendations,
-                session_id=session_id,
-                summary_type=summary_type,
-                persona=persona,
-                context=kwargs
-            )
-            
-            # Return result as ChatMessage
-            result_text = json.dumps(result, ensure_ascii=False, default=str)
-            return AgentRunResponse(
-                messages=[ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text=result_text)]
-                )]
-            )
-            
-        except Exception as e:
-            logger.error(f"Error in session summarization", error=str(e), exc_info=True)
-            return AgentRunResponse(
-                messages=[ChatMessage(
-                    role=Role.ASSISTANT,
-                    contents=[TextContent(text=f"Error: {str(e)}")]
-                )]
-            )
-    
-    async def run_stream(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AsyncIterable[AgentRunResponseUpdate]:
-        """Stream responses - REQUIRED by MAF."""
-        result = await self.run(messages, thread=thread, **kwargs)
-        
-        for message in result.messages:
-            yield AgentRunResponseUpdate(
-                messages=[message]
-            )
-    
-    async def generate_session_summary(
-        self,
-        transcript_segments: List[Dict[str, Any]],
-        sentiment_data: Optional[Dict[str, Any]] = None,
-        recommendations: Optional[Dict[str, Any]] = None,
-        session_id: Optional[str] = None,
-        summary_type: str = "detailed",
-        persona: str = "advisor",
-        context: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
-        """
-        Generate comprehensive session summary.
-        
-        Args:
-            transcript_segments: List of conversation segments with text, speaker, timestamp
-            sentiment_data: Aggregated sentiment analysis results
-            recommendations: Generated recommendations
-            session_id: Optional session identifier
-            summary_type: Level of detail (brief, detailed, comprehensive)
-            persona: Target audience (advisor, compliance, client, general)
-            context: Additional context
-            
-        Returns:
-            Dictionary containing comprehensive summary
-        """
-        logger.info(
-            "Generating session summary",
-            session_id=session_id,
-            segment_count=len(transcript_segments),
-            summary_type=summary_type,
-            persona=persona,
-            has_sentiment=bool(sentiment_data),
-            has_recommendations=bool(recommendations)
-        )
-        
-        try:
-            # Build full transcript from segments
-            full_transcript = self._build_transcript_from_segments(transcript_segments)
-            
-            # Build summary prompt
-            prompt = self._build_summary_prompt(
-                transcript=full_transcript,
-                transcript_segments=transcript_segments,
-                sentiment_data=sentiment_data,
-                recommendations=recommendations,
-                summary_type=summary_type,
-                persona=persona
-            )
-            
-            # Call Azure OpenAI
-            response = await self.client.chat.completions.create(
-                model=self.deployment,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": self._get_persona_system_message(persona)
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ],
-                temperature=0.4,  # Moderate creativity for summaries
-                response_format={"type": "json_object"}
-            )
-            
-            # Parse response
-            result = json.loads(response.choices[0].message.content)
-            
-            # Enhance with metadata
-            result["metadata"] = {
-                "session_id": session_id,
-                "generated_at": datetime.utcnow().isoformat(),
-                "summary_type": summary_type,
-                "persona": persona,
-                "segment_count": len(transcript_segments),
-                "has_sentiment_data": bool(sentiment_data),
-                "has_recommendations": bool(recommendations),
-                "agent": self.name
-            }
-            
-            logger.info(
-                "Session summary generated",
-                key_points=len(result.get("key_points", [])),
-                action_items=len(result.get("action_items", [])),
-                decisions=len(result.get("decisions_made", []))
-            )
-            
-            return result
-            
-        except Exception as e:
-            logger.error(f"Failed to generate session summary", error=str(e), exc_info=True)
-            raise
-    
-    def _build_transcript_from_segments(
-        self,
-        segments: List[Dict[str, Any]]
-    ) -> str:
-        """Build formatted transcript from segments."""
-        transcript_lines = []
-        
-        for segment in segments:
-            speaker = segment.get("speaker", "Unknown")
-            text = segment.get("text", "")
-            timestamp = segment.get("timestamp", "")
-            
-            if timestamp:
-                transcript_lines.append(f"[{timestamp}] {speaker}: {text}")
-            else:
-                transcript_lines.append(f"{speaker}: {text}")
-        
-        return "\n\n".join(transcript_lines)
-    
-    def _build_summary_prompt(
-        self,
-        transcript: str,
-        transcript_segments: List[Dict[str, Any]],
-        sentiment_data: Optional[Dict[str, Any]],
-        recommendations: Optional[Dict[str, Any]],
-        summary_type: str,
-        persona: str
-    ) -> str:
-        """Build specialized prompt for investment session summary."""
-        
-        # Build sentiment context section
-        sentiment_section = ""
-        if sentiment_data:
-            sentiment_section = f"""
+_PERSONA_SYSTEM = {
+    "advisor": (
+        "You are an AI assistant helping financial advisors summarize client meetings. Focus on actionable insights, "
+        "follow-ups, and advisor-relevant details. Include both strategic and tactical information. Highlight areas "
+        "requiring attention or follow-up."
+    ),
+    "compliance": (
+        "You are an AI assistant helping compliance officers review advisor-client interactions. Focus on regulatory "
+        "compliance, suitability discussions, disclosures, and conduct. Highlight potential compliance concerns or "
+        "required documentation for a human reviewer; you do not make compliance determinations."
+    ),
+    "client": (
+        "You are an AI assistant drafting client-friendly meeting summaries for the advisor to review. Use clear, "
+        "jargon-free language. Focus on what the client needs to know and do. Make action items and next steps clear."
+    ),
+    "general": (
+        "You are an AI assistant creating balanced, comprehensive meeting summaries. Provide objective, factual "
+        "summaries suitable for general documentation. Include all relevant details without bias toward any audience."
+    ),
+}
 
-SENTIMENT ANALYSIS INSIGHTS:
-The following sentiment data was collected throughout the conversation:
-{json.dumps(sentiment_data, indent=2, default=str)}
-
-Use this sentiment analysis to:
-- Assess the client's emotional journey and investment readiness
-- Identify concerns, confidence levels, and decision-making patterns
-- Understand risk tolerance indicators
-- Track engagement and trust-building moments
-"""
-        
-        # Build recommendations section
-        recommendations_section = ""
-        if recommendations:
-            recommendations_section = f"""
-
-INVESTMENT RECOMMENDATIONS GENERATED:
-The following recommendations were created based on the conversation:
-{json.dumps(recommendations, indent=2, default=str)}
-
-Incorporate these recommendations into your summary by:
-- Noting which recommendations align with discussed topics
-- Highlighting client reactions to investment suggestions
-- Tracking recommendation acceptance, questions, or concerns
-- Identifying next steps for recommendation follow-through
-"""
-        
-        # Determine detail level
-        if summary_type == "brief":
-            detail_guidance = "Provide a concise 2-3 paragraph summary focusing on the most critical points."
-        elif summary_type == "detailed":
-            detail_guidance = "Provide a comprehensive summary covering all important aspects of the conversation."
-        else:  # comprehensive
-            detail_guidance = "Provide an exhaustive summary with detailed coverage of all discussion points, decisions, and nuances."
-        
-        prompt = f"""Generate a comprehensive summary of this investment advisor-client session.
-
-CONVERSATION TRANSCRIPT ({len(transcript_segments)} segments):
-{transcript}
-{sentiment_section}
-{recommendations_section}
-
-SUMMARY REQUIREMENTS:
-- Summary Type: {summary_type}
-- Target Persona: {persona}
-- {detail_guidance}
-
-IMPORTANT: Integrate the sentiment analysis and recommendations data above into your summary. 
-The summary should reflect how the client's emotional state, investment readiness, and risk 
-tolerance evolved throughout the conversation, and how the generated recommendations align 
-with the discussion topics and client needs.
-
-Provide the summary in this JSON structure:
-
-{{
-    "summary": "Main narrative summary of the session",
-    
-    "key_points": [
-        "Key point 1",
-        "Key point 2",
-        "Key point 3"
-    ],
-    
-    "action_items": [
-        {{
-            "action": "Specific action to be taken",
-            "responsible": "advisor|client|both",
-            "deadline": "timeframe or specific date",
-            "priority": "high|medium|low",
-            "details": "Additional context"
-        }}
-    ],
-    
-    "decisions_made": [
-        {{
-            "decision": "What was decided",
-            "rationale": "Why this decision was made",
-            "impact": "Expected impact or outcome"
-        }}
-    ],
-    
-    "client_commitments": [
-        {{
-            "commitment": "What client committed to",
-            "timeline": "When they committed to do it",
-            "notes": "Additional context"
-        }}
-    ],
-    
-    "topics_discussed": [
-        {{
-            "topic": "Topic name",
-            "summary": "Brief summary of discussion",
-            "key_insights": ["insight1", "insight2"]
-        }}
-    ],
-    
-    "recommendations_reviewed": [
-        {{
-            "recommendation": "Investment recommendation discussed",
-            "client_response": "How client responded",
-            "status": "accepted|considering|declined|deferred",
-            "next_steps": "What happens next"
-        }}
-    ],
-    
-    "sentiment_progression": {{
-        "initial_state": "Client's emotional state at start",
-        "final_state": "Client's emotional state at end",
-        "key_shifts": ["Notable changes in sentiment or readiness"],
-        "overall_trajectory": "improving|declining|stable",
-        "investment_readiness_score": "Numeric score from sentiment analysis if available",
-        "dominant_emotions": ["Top emotions observed during session"]
-    }},
-    
-    "risk_tolerance_assessment": {{
-        "assessed_level": "conservative|moderate|aggressive|very_aggressive",
-        "evidence": ["Supporting observations from conversation and sentiment data"],
-        "confidence": "high|medium|low",
-        "consistency": "Whether stated preferences align with emotional indicators"
-    }},
-    
-    "analytics_summary": {{
-        "sentiment_insights": "How sentiment analysis informed understanding of the client",
-        "recommendation_alignment": "How well recommendations matched client needs and discussion",
-        "emotional_indicators": "Key emotional states that influenced the conversation",
-        "readiness_factors": "What contributed to or hindered investment readiness"
-    }},
-    
-    "investment_readiness": {{
-        "current_level": "Description of client readiness",
-        "factors": ["Factors affecting readiness"],
-        "recommendations": ["Steps to improve readiness if needed"]
-    }},
-    
-    "follow_ups": [
-        {{
-            "topic": "Follow-up topic",
-            "purpose": "Why this follow-up is needed",
-            "suggested_timeline": "When to follow up",
-            "preparation_needed": "What to prepare"
-        }}
-    ],
-    
-    "compliance_notes": [
-        "Any compliance-relevant observations, disclosures made, or concerns"
-    ],
-    
-    "advisor_notes": "Private notes for the advisor (not for client)",
-    
-    "client_summary": "Simplified summary suitable for sharing with client",
-    
-    "next_meeting_agenda": [
-        "Suggested topic 1",
-        "Suggested topic 2"
-    ]
-}}
-
-PERSONA-SPECIFIC GUIDANCE:
-
-{self._get_persona_guidance(persona)}
-
-Be thorough, accurate, and professional. Base all insights on the actual conversation content."""
-        
-        return prompt
-    
-    def _get_persona_system_message(self, persona: str) -> str:
-        """Get system message tailored to persona."""
-        
-        if persona == "advisor":
-            return """You are an AI assistant helping financial advisors summarize client meetings.
-Focus on actionable insights, follow-ups, and advisor-relevant details.
-Include both strategic and tactical information.
-Highlight areas requiring attention or follow-up."""
-        
-        elif persona == "compliance":
-            return """You are an AI assistant helping compliance officers review advisor-client interactions.
-Focus on regulatory compliance, suitability, disclosures, and risk assessment.
-Highlight any potential compliance concerns or required documentation.
-Ensure all recommendations align with suitability standards."""
-        
-        elif persona == "client":
-            return """You are an AI assistant creating client-friendly meeting summaries.
-Use clear, jargon-free language.
-Focus on what the client needs to know and do.
-Make action items and next steps crystal clear."""
-        
-        else:  # general
-            return """You are an AI assistant creating balanced, comprehensive meeting summaries.
-Provide objective, factual summaries suitable for general documentation.
-Include all relevant details without bias toward any specific audience."""
-    
-    def _get_persona_guidance(self, persona: str) -> str:
-        """Get specific guidance for persona."""
-        
-        if persona == "advisor":
-            return """
+_PERSONA_GUIDANCE = {
+    "advisor": """
 ADVISOR FOCUS:
 - What does the advisor need to do next?
 - What client concerns need addressing?
@@ -478,21 +77,17 @@ ADVISOR FOCUS:
 - What research or preparation is needed?
 - What products/strategies to explore further?
 - Client relationship insights
-"""
-        
-        elif persona == "compliance":
-            return """
+""",
+    "compliance": """
 COMPLIANCE FOCUS:
 - Were all disclosures properly made?
-- Is there alignment between recommendations and client suitability?
+- Were the client's stated objectives, risk preferences and constraints discussed before any product was mentioned?
 - Were any high-risk products discussed with appropriate context?
 - Are there any pressure tactics or concerning language?
 - Is documentation complete?
-- Are there any regulatory red flags?
-"""
-        
-        elif persona == "client":
-            return """
+- Are there any regulatory red flags for human review?
+""",
+    "client": """
 CLIENT FOCUS:
 - What did we agree on?
 - What am I supposed to do next?
@@ -500,132 +95,402 @@ CLIENT FOCUS:
 - What should I expect?
 - Keep it simple and actionable
 - No financial jargon
-"""
-        
-        else:  # general
-            return """
+""",
+    "general": """
 GENERAL FOCUS:
 - Comprehensive but balanced
 - All stakeholders' perspectives
 - Complete documentation
 - Objective tone
-"""
-    
-    async def generate_persona_summaries(
+""",
+}
+
+_DETAIL_GUIDANCE = {
+    "brief": "Provide a concise 2-3 paragraph summary focusing on the most critical points.",
+    "detailed": "Provide a comprehensive summary covering all important aspects of the conversation.",
+    "comprehensive": (
+        "Provide an exhaustive summary with detailed coverage of all discussion points, decisions, and nuances."
+    ),
+}
+
+_ACTION_SYSTEM = (
+    "You are an AI assistant specialized in extracting actionable tasks from conversations. "
+    f"{REDACTION_NOTICE} Respond with a single JSON object and nothing else."
+)
+
+
+def _strings(value: Any, limit: int = _LIST_LIMIT, size: int = 400) -> List[str]:
+    return [short_str(item, size) for item in as_list(value)[:limit] if isinstance(item, (str, int, float))]
+
+
+def _records(value: Any, fields: Dict[str, int], limit: int = _LIST_LIMIT) -> List[Dict[str, Any]]:
+    """Normalise a list of records to known string fields (plain strings become the first field)."""
+    first = next(iter(fields))
+    records: List[Dict[str, Any]] = []
+    for item in as_list(value)[:limit]:
+        if isinstance(item, str):
+            records.append({first: short_str(item, fields[first])})
+        elif isinstance(item, dict):
+            record = {key: short_str(item.get(key), size) for key, size in fields.items() if item.get(key) not in (None, "")}
+            if record:
+                records.append(record)
+    return records
+
+
+def _action_items(value: Any) -> List[Dict[str, Any]]:
+    items = []
+    for item in as_list(value)[:_LIST_LIMIT]:
+        item = {"action": item} if isinstance(item, str) else as_dict(item)
+        action = short_str(item.get("action"), 500)
+        if not action:
+            continue
+        entry: Dict[str, Any] = {"action": action}
+        if item.get("responsible"):
+            entry["responsible"] = enum_or(item.get("responsible"), _RESPONSIBLE, "both")
+        if item.get("priority"):
+            entry["priority"] = enum_or(item.get("priority"), _PRIORITY, "medium")
+        for key, size in (("deadline", 120), ("details", 500), ("context", 500), ("success_criteria", 300)):
+            if item.get(key):
+                entry[key] = short_str(item.get(key), size)
+        dependencies = _strings(item.get("dependencies"), 10, 200)
+        if dependencies:
+            entry["dependencies"] = dependencies
+        items.append(entry)
+    return items
+
+
+def _topics(value: Any) -> List[Dict[str, Any]]:
+    topics: List[Dict[str, Any]] = []
+    for item in as_list(value)[:_LIST_LIMIT]:
+        if isinstance(item, str):
+            topics.append({"topic": short_str(item, 200), "summary": "", "key_insights": []})
+        elif isinstance(item, dict) and (item.get("topic") or item.get("summary")):
+            topics.append(
+                {
+                    "topic": short_str(item.get("topic"), 200),
+                    "summary": short_str(item.get("summary"), 800),
+                    "key_insights": _strings(item.get("key_insights"), 8, 300),
+                }
+            )
+    return topics
+
+
+def _reviewed(value: Any) -> List[Dict[str, Any]]:
+    reviewed: List[Dict[str, Any]] = []
+    for item in as_list(value)[:_LIST_LIMIT]:
+        if isinstance(item, str):
+            reviewed.append({"recommendation": short_str(item, 500)})
+        elif isinstance(item, dict) and item.get("recommendation"):
+            entry = {
+                "recommendation": short_str(item.get("recommendation"), 500),
+                "client_response": short_str(item.get("client_response"), 500),
+                "next_steps": short_str(item.get("next_steps"), 500),
+            }
+            if item.get("status"):
+                entry["status"] = enum_or(item.get("status"), _STATUS, "considering")
+            reviewed.append(entry)
+    return reviewed
+
+
+def _normalise_summary(raw: Dict[str, Any]) -> Dict[str, Any]:
+    progression = as_dict(raw.get("sentiment_progression"))
+    discussion = as_dict(raw.get("risk_tolerance_discussion"))
+    analytics = as_dict(raw.get("analytics_summary"))
+    readiness = as_dict(raw.get("investment_readiness"))
+    return {
+        "summary": short_str(raw.get("summary"), 6000),
+        "key_points": _strings(raw.get("key_points")),
+        "action_items": _action_items(raw.get("action_items")),
+        "decisions_made": _records(
+            raw.get("decisions_made"), {"decision": 500, "rationale": 500, "impact": 500}
+        ),
+        "client_commitments": _records(
+            raw.get("client_commitments"), {"commitment": 500, "timeline": 200, "notes": 500}
+        ),
+        "topics_discussed": _topics(raw.get("topics_discussed")),
+        "recommendations_reviewed": _reviewed(raw.get("recommendations_reviewed")),
+        "sentiment_progression": {
+            "initial_state": short_str(progression.get("initial_state"), 300),
+            "final_state": short_str(progression.get("final_state"), 300),
+            "key_shifts": _strings(progression.get("key_shifts"), 10, 300),
+            "overall_trajectory": enum_or(progression.get("overall_trajectory"), _TRAJECTORY, "stable"),
+            "investment_readiness_score": clamp(progression.get("investment_readiness_score"), 0.0, 1.0),
+            "dominant_emotions": _strings(progression.get("dominant_emotions"), 6, 60),
+        },
+        "risk_tolerance_discussion": {
+            "client_statements": _strings(discussion.get("client_statements"), 10, 400),
+            "follow_up_questions": _strings(discussion.get("follow_up_questions"), 10, 300),
+            "note": "Not an assessment. Risk tolerance is taken only from the advisor-confirmed structured profile.",
+        },
+        "analytics_summary": {
+            key: short_str(analytics.get(key), 600)
+            for key in (
+                "sentiment_insights",
+                "recommendation_alignment",
+                "emotional_indicators",
+                "readiness_factors",
+            )
+        },
+        "investment_readiness": {
+            "current_level": short_str(readiness.get("current_level"), 400),
+            "factors": _strings(readiness.get("factors"), 10, 300),
+            "recommendations": _strings(readiness.get("recommendations"), 10, 300),
+        },
+        "follow_ups": _records(
+            raw.get("follow_ups"),
+            {"topic": 200, "purpose": 400, "suggested_timeline": 120, "preparation_needed": 400},
+        ),
+        "compliance_notes": _strings(raw.get("compliance_notes"), 15, 600),
+        "advisor_notes": short_str(raw.get("advisor_notes"), 3000),
+        "client_summary": short_str(raw.get("client_summary"), 3000),
+        "next_meeting_agenda": _strings(raw.get("next_meeting_agenda"), 15, 300),
+    }
+
+
+def _approved_only(recommendations: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Recommendations reach a summary only when explicitly approved (P03 workflow); drafts never do."""
+    if isinstance(recommendations, dict) and recommendations.get("release_status") == "approved":
+        return recommendations
+    return None
+
+
+class InvestmentSummarizationAgent:
+    """Persona-based summaries and action items over redacted segments."""
+
+    def __init__(
         self,
-        transcript_segments: List[Dict[str, Any]],
+        settings: Any,
+        llm: AdvisorLLM,
+        name: str = "investment_summarization",
+        description: str = "Creates investment session summaries (redacted input only; human review required)",
+    ) -> None:
+        self.app_settings = settings
+        self.name = name
+        self.description = description
+        self._llm = llm
+        self._agents: Dict[str, Any] = {}
+        self.summary_types = list(SUMMARY_TYPES)
+        self.personas = list(PERSONAS)
+
+    @property
+    def capabilities(self) -> List[str]:
+        return [
+            "session_summarization",
+            "action_item_extraction",
+            "decision_tracking",
+            "commitment_tracking",
+            "persona_based_summaries",
+            "follow_up_recommendations",
+        ]
+
+    def _agent(self, key: str, role: ModelRole, instructions: str) -> Any:
+        if key not in self._agents:
+            self._agents[key] = self._llm.build_agent(
+                role, name=f"{self.name}_{key}", instructions=instructions, response_format=JSON_OBJECT_FORMAT
+            )
+        return self._agents[key]
+
+    def _persona_system(self, persona: str) -> str:
+        return f"{_PERSONA_SYSTEM.get(persona, _PERSONA_SYSTEM['general'])} {REDACTION_NOTICE} Respond with a single JSON object and nothing else."
+
+    # ------------------------------------------------------------------------------------------- summary
+    async def generate_session_summary(
+        self,
+        transcript_segments: Sequence[RedactedSegment],
         sentiment_data: Optional[Dict[str, Any]] = None,
         recommendations: Optional[Dict[str, Any]] = None,
-        session_id: Optional[str] = None
-    ) -> Dict[str, Dict[str, Any]]:
-        """
-        Generate summaries for all personas in parallel.
-        
-        Returns:
-            Dictionary with keys: advisor, compliance, client, general
-        """
-        logger.info("Generating multi-persona summaries", session_id=session_id)
-        
-        # Generate all persona summaries in parallel
-        tasks = []
-        for persona in self.personas:
-            task = self.generate_session_summary(
-                transcript_segments=transcript_segments,
-                sentiment_data=sentiment_data,
-                recommendations=recommendations,
-                session_id=session_id,
-                summary_type="detailed",
-                persona=persona
-            )
-            tasks.append(task)
-        
-        results = await asyncio.gather(*tasks)
-        
-        # Build result dictionary
-        persona_summaries = {}
-        for persona, result in zip(self.personas, results):
-            persona_summaries[persona] = result
-        
+        session_id: Optional[str] = None,
+        summary_type: str = "detailed",
+        persona: str = "advisor",
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Summarise redacted segments. ``context`` is accepted for compatibility and ignored."""
+        segments = require_redacted_segments(transcript_segments)
+        summary_type = enum_or(summary_type, set(SUMMARY_TYPES), "detailed")
+        persona = enum_or(persona, set(PERSONAS), "general")
+        fitted, truncated = fit_segments(segments, _MAX_TRANSCRIPT_CHARS)
+        transcript = join_segments(fitted)
+        approved = _approved_only(recommendations)
         logger.info(
-            "Multi-persona summaries generated",
-            persona_count=len(persona_summaries)
+            "summary.generate",
+            session_id=session_id,
+            segment_count=len(segments),
+            summary_type=summary_type,
+            persona=persona,
+            has_sentiment=bool(sentiment_data),
+            has_recommendations=bool(approved),
+            truncated=truncated,
         )
-        
-        return persona_summaries
-    
-    async def extract_action_items(
+
+        sentiment_section = ""
+        if sentiment_data:
+            sentiment_section = f"""
+
+SENTIMENT ANALYSIS (advisor coaching context only; not a suitability or risk-tolerance assessment):
+{json.dumps(sanitize_context(sentiment_data), indent=2, default=str)}
+
+Use it only to describe the emotional journey and engagement. Do not infer risk tolerance or product suitability from it.
+"""
+        recommendations_section = ""
+        if approved:
+            recommendations_section = f"""
+
+APPROVED RECOMMENDATIONS (released by a human reviewer):
+{json.dumps(sanitize_context(approved), indent=2, default=str)}
+"""
+        truncated_note = (
+            "\nNOTE: the middle of a very long transcript was omitted to fit the model context; say so in the summary.\n"
+            if truncated
+            else ""
+        )
+        prompt = f"""Generate a comprehensive summary of this investment advisor-client session.
+
+CONVERSATION TRANSCRIPT ({len(segments)} segments, redacted):
+{wrap_transcript(transcript)}
+{truncated_note}{sentiment_section}{recommendations_section}
+
+SUMMARY REQUIREMENTS:
+- Summary Type: {summary_type}
+- Target Persona: {persona}
+- {_DETAIL_GUIDANCE[summary_type]}
+- Do not assess the client's risk tolerance or suitability. Record only what was said about risk, objectives and constraints.
+- AI-generated draft for human review: do not present anything as an approved recommendation or advice.
+
+Provide the summary in this JSON structure (omit nothing; use empty lists or empty strings when there is no content):
+
+{{
+    "summary": "Main narrative summary of the session",
+    "key_points": ["Key point"],
+    "action_items": [
+        {{"action": "Specific action", "responsible": "advisor|client|both", "deadline": "timeframe or date", "priority": "high|medium|low", "details": "Additional context"}}
+    ],
+    "decisions_made": [{{"decision": "What was decided", "rationale": "Why", "impact": "Expected impact"}}],
+    "client_commitments": [{{"commitment": "What the client committed to", "timeline": "When", "notes": "Context"}}],
+    "topics_discussed": [{{"topic": "Topic name", "summary": "Brief summary", "key_insights": ["insight"]}}],
+    "recommendations_reviewed": [
+        {{"recommendation": "Investment idea discussed in the conversation", "client_response": "How the client responded", "status": "accepted|considering|declined|deferred", "next_steps": "What happens next"}}
+    ],
+    "sentiment_progression": {{
+        "initial_state": "Client's emotional state at start",
+        "final_state": "Client's emotional state at end",
+        "key_shifts": ["Notable changes in sentiment or engagement"],
+        "overall_trajectory": "improving|declining|stable",
+        "investment_readiness_score": <number 0.0-1.0 or null>,
+        "dominant_emotions": ["Top emotions observed"]
+    }},
+    "risk_tolerance_discussion": {{
+        "client_statements": ["What the client said about risk, loss or volatility (paraphrase; this is not an assessment)"],
+        "follow_up_questions": ["Questions the advisor should ask to confirm the structured profile"]
+    }},
+    "analytics_summary": {{
+        "sentiment_insights": "How the tone informed understanding of the conversation",
+        "recommendation_alignment": "Only if approved recommendations were provided; otherwise empty",
+        "emotional_indicators": "Key emotional states that influenced the conversation",
+        "readiness_factors": "What contributed to or hindered readiness to decide"
+    }},
+    "investment_readiness": {{"current_level": "Description of readiness to engage", "factors": ["factor"], "recommendations": ["Steps to help"]}},
+    "follow_ups": [{{"topic": "Follow-up topic", "purpose": "Why", "suggested_timeline": "When", "preparation_needed": "What to prepare"}}],
+    "compliance_notes": ["Compliance-relevant observations, disclosures made, or concerns for human review"],
+    "advisor_notes": "Private notes for the advisor (not for the client)",
+    "client_summary": "Simplified draft the advisor may review before sharing; no scores, no sentiment labels",
+    "next_meeting_agenda": ["Suggested topic"]
+}}
+
+PERSONA-SPECIFIC GUIDANCE:
+{_PERSONA_GUIDANCE[persona]}
+Be thorough, accurate and professional. Base all content strictly on the conversation text."""
+        raw = await self._llm.run_json(
+            self._agent(f"summary_{persona}", ModelRole.SYNTHESIZER, self._persona_system(persona)),
+            prompt,
+            purpose=f"summary_{persona}",
+        )
+        result = _normalise_summary(raw)
+        result["metadata"] = {
+            "session_id": session_id,
+            "generated_at": utc_now_iso(),
+            "summary_type": summary_type,
+            "persona": persona,
+            "segment_count": len(segments),
+            "has_sentiment_data": bool(sentiment_data),
+            "has_recommendations": bool(approved),
+            "transcript_truncated": truncated,
+            "ai_generated": True,
+            "human_review_required": True,
+            "not_a_suitability_assessment": True,
+            "agent": self.name,
+        }
+        logger.info(
+            "summary.completed",
+            key_points=len(result["key_points"]),
+            action_items=len(result["action_items"]),
+            decisions=len(result["decisions_made"]),
+        )
+        return result
+
+    async def generate_persona_summaries(
         self,
-        transcript_segments: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """
-        Extract action items from transcript.
-        
-        Focus on concrete, actionable tasks with clear ownership.
-        """
-        logger.info("Extracting action items")
-        
-        transcript = self._build_transcript_from_segments(transcript_segments)
-        
-        prompt = f"""Analyze this investment advisor-client conversation and extract all action items.
+        transcript_segments: Sequence[RedactedSegment],
+        sentiment_data: Optional[Dict[str, Any]] = None,
+        recommendations: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Summaries for every persona, generated in parallel: ``{advisor, compliance, client, general}``."""
+        segments = require_redacted_segments(transcript_segments)
+        logger.info("summary.multi_persona", session_id=session_id, personas=len(self.personas))
+        results = await asyncio.gather(
+            *(
+                self.generate_session_summary(
+                    segments,
+                    sentiment_data=sentiment_data,
+                    recommendations=recommendations,
+                    session_id=session_id,
+                    summary_type="detailed",
+                    persona=persona,
+                )
+                for persona in self.personas
+            )
+        )
+        return dict(zip(self.personas, results))
 
-Conversation:
-{transcript}
+    # ------------------------------------------------------------------------------------------ actions
+    async def extract_action_items(self, transcript_segments: Sequence[RedactedSegment]) -> List[Dict[str, Any]]:
+        """Concrete, owned action items from redacted segments."""
+        segments = require_redacted_segments(transcript_segments)
+        fitted, truncated = fit_segments(segments, _MAX_TRANSCRIPT_CHARS)
+        transcript = join_segments(fitted)
+        logger.info("summary.action_items", segment_count=len(segments), truncated=truncated)
+        prompt = f"""Analyze this investment advisor-client conversation (redacted) and extract all action items.
 
-Identify and return action items in JSON format:
+{wrap_transcript(transcript)}
+
+Return JSON:
 {{
     "action_items": [
         {{
             "action": "Specific, actionable task",
             "responsible": "advisor|client|both",
-            "deadline": "Timeframe or date",
+            "deadline": "Timeframe or date, if stated",
             "priority": "high|medium|low",
             "context": "Why this action is needed",
             "dependencies": ["Any prerequisites"],
-            "success_criteria": "How to know it's done"
+            "success_criteria": "How to know it is done"
         }}
     ]
 }}
 
 GUIDELINES:
-- Only include concrete, actionable items (not vague intentions)
-- Assign clear responsibility
-- Include realistic deadlines
-- Prioritize based on urgency and importance
-- Provide enough context for follow-through"""
-        
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.deployment,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are an AI assistant specialized in extracting actionable tasks from conversations."
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ],
-                temperature=0.3,  # Lower temperature for extraction
-                response_format={"type": "json_object"}
-            )
-            
-            result = json.loads(response.choices[0].message.content)
-            action_items = result.get("action_items", [])
-            
-            logger.info(
-                "Action items extracted",
-                count=len(action_items)
-            )
-            
-            return action_items
-            
-        except Exception as e:
-            logger.error("Failed to extract action items", error=str(e), exc_info=True)
-            raise
-    
+- Only include concrete, actionable items stated or clearly implied in the conversation (not vague intentions)
+- Assign responsibility only when it is clear from the text
+- Do not invent deadlines; leave the field out when none was stated"""
+        raw = await self._llm.run_json(
+            self._agent("actions", ModelRole.SPECIALIST, _ACTION_SYSTEM), prompt, purpose="summary_action_items"
+        )
+        items = _action_items(raw.get("action_items"))
+        logger.info("summary.action_items_extracted", count=len(items))
+        return items
+
     def get_capabilities(self) -> Dict[str, Any]:
-        """Return agent capabilities for the planner."""
+        """Capability description for the planner / API (no secrets)."""
         return {
             "agent_name": self.name,
             "description": self.description,
@@ -638,6 +503,13 @@ GUIDELINES:
                 "action_item_extraction",
                 "decision_tracking",
                 "sentiment_integration",
-                "recommendation_integration"
-            ]
+            ],
+            "limitations": [
+                "AI-generated drafts; human review required",
+                "never assesses risk tolerance or suitability",
+                "only approved recommendations are ever included",
+            ],
         }
+
+
+__all__ = ["InvestmentSummarizationAgent", "PERSONAS", "SUMMARY_TYPES"]

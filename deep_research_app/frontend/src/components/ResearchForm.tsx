@@ -260,7 +260,7 @@ export default function ResearchForm({ onResearchStart, sessionId }: ResearchFor
                   </p>
                   <div className="flex gap-2 flex-wrap">
                     <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-primary-500/20 text-primary-300">
-                      {task.executionMode === 'workflow' && '📋 YAML'}
+                      {task.executionMode === 'workflow' && '📋 Workflow'}
                       {task.executionMode === 'code' && '💻 Code'}
                       {task.executionMode === 'maf-workflow' && '🔗 MAF'}
                     </span>
@@ -400,12 +400,12 @@ export default function ResearchForm({ onResearchStart, sessionId }: ResearchFor
               }
               className="w-full px-4 py-3 bg-slate-700 border border-slate-600 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
             >
-              <option value="workflow">Workflow Engine (Declarative YAML)</option>
+              <option value="workflow">Research Workflow (Agent Graph)</option>
               <option value="code">Code-Based (Programmatic Patterns)</option>
               <option value="maf-workflow">MAF Workflows (Graph-Based)</option>
             </select>
             <p className="text-xs text-slate-500 mt-1">
-              Choose between declarative YAML, code-based patterns, or MAF graph-based workflows
+              Both graph options run the same agent graph; code-based runs the programmatic pipeline
             </p>
           </div>
 

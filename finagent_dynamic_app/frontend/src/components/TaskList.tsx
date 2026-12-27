@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { FileText, FolderOpen, Trash2 } from 'lucide-react';
-import { apiClient, TaskListItem } from '../lib/api';
+import { apiClient, apiErrorMessage, TaskListItem } from '../lib/api';
 
 interface TaskListProps {
   onTaskSelect: (sessionId: string, planId: string) => void;
@@ -10,10 +10,10 @@ interface TaskListProps {
 export function TaskList({ onTaskSelect, selectedPlanId }: TaskListProps) {
   const queryClient = useQueryClient();
   
-  const { data: tasks, isLoading } = useQuery({
+  const { data: tasks, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['tasks'],
     queryFn: () => apiClient.getAllTasks(),
-    refetchInterval: 5000, // Refresh every 5 seconds
+    refetchInterval: query => query.state.status === 'error' ? false : 5000,
   });
 
   const deleteMutation = useMutation({
@@ -53,13 +53,18 @@ export function TaskList({ onTaskSelect, selectedPlanId }: TaskListProps) {
           <h2 className="text-sm font-medium text-white">My Research</h2>
         </div>
         <p className="text-xs text-slate-400 mt-1">
-          {tasks?.length || 0} tasks
+          {isError ? 'Tasks unavailable' : `${tasks?.length ?? 0} tasks`}
         </p>
       </div>
 
       {/* Minimal Task List - Compact Icons */}
       <div className="flex-1 overflow-y-auto">
-        {tasks && tasks.length > 0 ? (
+        {isError ? (
+          <div className="p-3 text-xs text-red-300">
+            <p role="alert">{apiErrorMessage(error, 'Could not load research tasks. Check service access.')}</p>
+            <button type="button" className="mt-2 underline" onClick={() => refetch()}>Retry</button>
+          </div>
+        ) : tasks && tasks.length > 0 ? (
           <div className="p-2 space-y-1">
             {tasks.map((task: TaskListItem) => (
               <div

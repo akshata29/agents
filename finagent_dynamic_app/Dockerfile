@@ -1,18 +1,27 @@
 # Multi-stage build for Finagent Dynamic App
 
-# Stage 1: Build Frontend
-FROM node:18-alpine AS frontend-builder
+# Stage 1: Build Frontend (Node 24 LTS is supported through April 2028).
+FROM node:24-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 COPY finagent_dynamic_app/frontend/package*.json ./
 RUN npm ci
-COPY finagent_dynamic_app/frontend/ ./
+# Copy only build inputs, not host node_modules or an existing dist directory.
+COPY finagent_dynamic_app/frontend/index.html finagent_dynamic_app/frontend/*.config.* finagent_dynamic_app/frontend/tsconfig*.json ./
+COPY finagent_dynamic_app/frontend/src/ ./src/
 RUN npm run build
 
 # Stage 2: Build Backend
 FROM python:3.11-slim AS backend-builder
+WORKDIR /workspace/finagent_dynamic_app/backend
+COPY constraints-maf128.txt /workspace/constraints-maf128.txt
+COPY accelerator_common/pyproject.toml accelerator_common/README.md /workspace/accelerator_common/
+COPY accelerator_common/src/ /workspace/accelerator_common/src/
 COPY finagent_dynamic_app/backend/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# The frozen constraints were produced on Windows. Keep every other pin unchanged.
+RUN python -c "from pathlib import Path; p = Path('/workspace/constraints-maf128.txt'); Path('/workspace/constraints-linux.txt').write_text(''.join(line for line in p.read_text(encoding='utf-8').splitlines(keepends=True) if not line.strip().lower().startswith('pywin32==')), encoding='utf-8')" \
+    && python -m pip install --no-cache-dir -c /workspace/constraints-linux.txt -r requirements.txt \
+    && python -m pip check
 
 # Stage 3: Runtime
 FROM python:3.11-slim

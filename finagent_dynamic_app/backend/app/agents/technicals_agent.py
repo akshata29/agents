@@ -10,21 +10,15 @@ from datetime import datetime
 import structlog
 
 # Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentRunResponseUpdate, AgentThread
+from agent_framework import AgentResponse, AgentResponseUpdate, AgentSession, Content, Message
+from .base import AgentExecutionError, DataUnavailableError, SpecialistAgent
 
-# Import data providers
-import sys
-from pathlib import Path
-bridge_dir = Path(__file__).parent.parent
-if str(bridge_dir) not in sys.path:
-    sys.path.insert(0, str(bridge_dir))
-
-from helpers.yfutils import YFUtils
+from ..helpers.yfutils import YFUtils
 
 logger = structlog.get_logger(__name__)
 
 
-class TechnicalsAgent(BaseAgent):
+class TechnicalsAgent(SpecialistAgent):
     """
     Technical Analysis Agent - Chart patterns and indicators specialist.
     
@@ -63,7 +57,7 @@ Be data-driven and explain the reasoning behind signals."""
         name: str = "TechnicalsAgent",
         description: str = "Technical analysis and charting specialist",
         chat_client: Any = None,  # Changed from azure_client to chat_client
-        model: str = "gpt-4o",
+        model: Optional[str] = None,
         tools: Optional[List[Dict[str, Any]]] = None
     ):
         """Initialize Technicals Agent."""
@@ -86,17 +80,18 @@ Be data-driven and explain the reasoning behind signals."""
             "assess_momentum"
         ]
     
-    async def run(
+    async def _run_impl(
         self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
+        messages: str | Message | list[str] | list[Message] | None = None,
         *,
-        thread: AgentThread | None = None,
+        stream: bool = False,
+        session: AgentSession | None = None,
         **kwargs: Any
-    ) -> AgentRunResponse:
+    ) -> AgentResponse:
         """Execute technical analysis (MAF required method)."""
         normalized_messages = self._normalize_messages(messages)
         if not normalized_messages:
-            return AgentRunResponse(messages=[ChatMessage(role=Role.ASSISTANT, contents=[TextContent(text="Hello! I'm a technical analysis agent.")])])
+            return AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text(text="Hello! I'm a technical analysis agent.")])])
         
         context = kwargs.get("context", {})
         ticker = context.get("ticker", kwargs.get("ticker"))
@@ -109,7 +104,7 @@ Be data-driven and explain the reasoning behind signals."""
         
         logger.info(
             "TechnicalsAgent starting",
-            task=task,
+            task_length=len(task),
             ticker=ticker,
             days=days,
             context_keys=list(context.keys())
@@ -162,12 +157,12 @@ Be data-driven and explain the reasoning behind signals."""
             })
             context["artifacts"] = artifacts
             
-            # Return proper AgentRunResponse with messages
-            return AgentRunResponse(
+            # Return proper AgentResponse with messages
+            return AgentResponse(
                 messages=[
-                    ChatMessage(
-                        role=Role.ASSISTANT,
-                        contents=[TextContent(text=result_text)]
+                    Message(
+                        role="assistant",
+                        contents=[Content.from_text(text=result_text)]
                     )
                 ]
             )
@@ -175,17 +170,10 @@ Be data-driven and explain the reasoning behind signals."""
         except Exception as e:
             logger.error(
                 f"TechnicalsAgent error analyzing {ticker}",
-                error=str(e),
+                error_type=type(e).__name__,
                 ticker=ticker
             )
-            return AgentRunResponse(
-                messages=[
-                    ChatMessage(
-                        role=Role.ASSISTANT,
-                        contents=[TextContent(text=f"Error performing technical analysis for {ticker}: {str(e)}")]
-                    )
-                ]
-            )
+            raise AgentExecutionError(f"Technical analysis failed for {ticker}: {e}") from e
     
     async def _fetch_technical_data(
         self,
@@ -204,33 +192,15 @@ Be data-driven and explain the reasoning behind signals."""
         """
         try:
             logger.info(f"Running technical analysis for {ticker} ({days} days)")
-            
-            # Run comprehensive technical analysis
-            technical_data = YFUtils.run_technical_analysis(ticker, days)
-            
-            if "error" in technical_data:
-                logger.warning(f"Technical analysis error for {ticker}: {technical_data['error']}")
-            else:
-                logger.info(
-                    f"Technical analysis completed successfully",
-                    ticker=ticker,
-                    overall_rating=technical_data.get("signals", {}).get("overall_rating", "N/A"),
-                    num_patterns=len(technical_data.get("candlestick_patterns", []))
-                )
-            
+            technical_data = await asyncio.to_thread(YFUtils.run_technical_analysis, ticker, days)
+            if technical_data.get("error") or not technical_data.get("indicators"):
+                raise DataUnavailableError("technicals")
             return technical_data
-            
-        except Exception as e:
-            logger.error(
-                f"Error fetching technical data for {ticker}",
-                error=str(e),
-                ticker=ticker
-            )
-            return {
-                "ticker_symbol": ticker,
-                "error": str(e),
-                "analysis": {}
-            }
+        except AgentExecutionError:
+            raise
+        except Exception as exc:
+            logger.warning("Technical data unavailable", error_type=type(exc).__name__)
+            raise DataUnavailableError("technicals") from None
     
     def _build_analysis_prompt_with_data(
         self,
@@ -272,7 +242,6 @@ ERROR: {technical_data['error']}
 Please inform the user that technical analysis data is not available for {ticker}.
 """
             return prompt
-        
         indicators = technical_data.get("indicators", {})
         patterns = technical_data.get("candlestick_patterns", [])
         signals = technical_data.get("signals", {})
@@ -415,44 +384,3 @@ Be specific with the actual numbers from the data above. Explain why certain ind
 """
         
         return prompt
-    
-    async def _execute_llm(self, prompt: str, session_id: Optional[str] = None) -> str:
-        """Execute LLM call using agent_framework's AzureAIAgentClient."""
-        if not self.chat_client:
-            return f"[Simulated Technical Analysis]\n{prompt}"
-        
-        from agent_framework import ChatMessage, Role
-        
-        messages = [
-            ChatMessage(role=Role.SYSTEM, text=self.system_prompt),
-            ChatMessage(role=Role.USER, text=prompt)
-        ]
-        
-        response = await self.chat_client.get_response(
-            messages=messages,
-            max_tokens=2000,
-            store=True,
-            conversation_id=session_id,
-            metadata={"maf_agent": self.name},
-        )
-        
-        return response.text
-    
-    def _create_response(self, text: str) -> AgentRunResponse:
-        """Create agent response following MAF pattern."""
-        return AgentRunResponse(messages=[ChatMessage(role=Role.ASSISTANT, contents=[TextContent(text=text)])])
-    
-    async def run_stream(self, messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None, *, thread: AgentThread | None = None, **kwargs: Any) -> AsyncIterable[AgentRunResponseUpdate]:
-        """Execute and yield streaming response (MAF required method)."""
-        response = await self.run(messages, thread=thread, **kwargs)
-        for message in response.messages:
-            if message.contents:
-                for content in message.contents:
-                    if isinstance(content, TextContent):
-                        yield AgentRunResponseUpdate(contents=[content], role=Role.ASSISTANT)
-    
-    async def process(self, task: str, context: Dict[str, Any] = None, session_id: Optional[str] = None) -> str:
-        """Legacy method for YAML workflow compatibility."""
-        context = context or {}
-        response = await self.run(messages=task, thread=None, ticker=context.get('ticker'), context=context, session_id=session_id)
-        return response.messages[-1].text if response.messages else ""

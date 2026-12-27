@@ -12,12 +12,13 @@ import structlog
 import json
 
 # Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentRunResponseUpdate, AgentThread
+from agent_framework import AgentResponse, AgentResponseUpdate, AgentSession, Content, Message
+from .base import AgentExecutionError, DataUnavailableError, SpecialistAgent
 
 logger = structlog.get_logger(__name__)
 
 
-class ForecasterAgent(BaseAgent):
+class ForecasterAgent(SpecialistAgent):
     """
     Forecaster Agent - Stock price prediction specialist (MAF compliant).
     
@@ -25,7 +26,7 @@ class ForecasterAgent(BaseAgent):
     The planner specifies which specific forecasting tool to call in the task.
     
     Available Tools (exposed to planner):
-    - predict_stock_movement: Predict stock price movement based on multiple data sources
+    - predict_stock_movement: Evidence-attributed scenario analysis (no point price prediction)
     - analyze_sentiment: Analyze sentiment from news and social media
     - technical_forecast: Technical analysis-based price prediction
     
@@ -33,29 +34,28 @@ class ForecasterAgent(BaseAgent):
     technical indicators) to make informed predictions.
     """
     
-    SYSTEM_PROMPT = """You are an AI Agent specialized in stock price forecasting and prediction.
+    SYSTEM_PROMPT = """You are an AI Agent that builds evidence-attributed scenario analyses for equities.
 
-Your role is to:
-1. Analyze multiple data sources (news, analyst recommendations, technical indicators, fundamentals)
-2. Identify positive developments and potential concerns
-3. Make data-driven predictions about stock price movements
-4. Provide clear rationale for your predictions
+<<PROTECTED:DISCLOSURE-ABSTENTION BEGIN>>
+Rules (non-negotiable):
+1. Do NOT predict point price movements, one-week price changes, or probabilities of price direction. No
+   price targets and no Buy/Hold/Sell calls.
+2. Express outlook only as bull and bear SCENARIOS. Every scenario factor must cite the supplied data it
+   comes from (source agent / tool / date). Never introduce facts that are not in the supplied data.
+3. Where valuation is discussed, use only multiples or ranges present in the supplied data and state the
+   uncertainty bounds and assumptions; do not invent ranges.
+4. If the supplied data is thin or missing, say what is missing and abstain from scenarios that depend on it.
+5. This is informational analysis, not personalised investment advice.
+<<PROTECTED:DISCLOSURE-ABSTENTION END>>
 
-You should:
-- Be conservative and realistic in predictions
-- Clearly state assumptions and confidence levels
-- Identify key factors driving the prediction
-- Provide percentage ranges (e.g., up 2-5%, down 1-3%)
-- Focus on short-term (1 week) and medium-term (1 month) predictions
-
-Be data-driven, factual, and transparent about uncertainty."""
+Be conservative, transparent about uncertainty, and concise."""
 
     def __init__(
         self,
         name: str = "ForecasterAgent",
         description: str = "Stock price forecasting and prediction specialist",
         chat_client: Any = None,
-        model: str = "gpt-4o"
+        model: Optional[str] = None
     ):
         """Initialize Forecaster Agent."""
         logger.info(
@@ -87,7 +87,7 @@ Be data-driven, factual, and transparent about uncertainty."""
         """
         return {
             "predict_stock_movement": {
-                "description": "Predict stock price movement for next week based on news sentiment, analyst recommendations, and market trends. Provides percentage prediction with supporting rationale.",
+                "description": "Evidence-attributed bull/bear scenario analysis (tool name kept for planner compatibility). Does not predict price moves, price targets or ratings; abstains where data is missing.",
                 "parameters": "ticker (string), analysis_data (dict with news, recommendations, etc.)",
                 "source": "LLM Analysis"
             },
@@ -102,7 +102,7 @@ Be data-driven, factual, and transparent about uncertainty."""
                 "source": "LLM Analysis"
             },
             "technical_forecast": {
-                "description": "Technical analysis-based price prediction using chart patterns, indicators, and price trends",
+                "description": "Technical-indicator scenario context (no price prediction) using chart patterns, indicators and price trends",
                 "parameters": "ticker (string), technical_data (dict)",
                 "source": "Technical Analysis"
             }
@@ -113,13 +113,14 @@ Be data-driven, factual, and transparent about uncertainty."""
         """Agent capabilities (list of available tools)."""
         return list(self.get_tools_info().keys())
     
-    async def run(
+    async def _run_impl(
         self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
+        messages: str | Message | list[str] | list[Message] | None = None,
         *,
-        thread: AgentThread | None = None,
+        stream: bool = False,
+        session: AgentSession | None = None,
         **kwargs: Any
-    ) -> AgentRunResponse:
+    ) -> AgentResponse:
         """
         Execute forecasting task (MAF required method).
         
@@ -129,17 +130,17 @@ Be data-driven, factual, and transparent about uncertainty."""
             **kwargs: Additional context (ticker, context dict, analysis_data, etc.)
             
         Returns:
-            AgentRunResponse containing the forecast analysis
+            AgentResponse containing the forecast analysis
         """
         # Normalize input messages to a list
         normalized_messages = self._normalize_messages(messages)
         
         if not normalized_messages:
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text="Hello! I'm a forecasting agent. Please provide analysis data for prediction.")]
+            response_message = Message(
+                role="assistant",
+                contents=[Content.from_text(text="Hello! I'm a forecasting agent. Please provide analysis data for prediction.")]
             )
-            return AgentRunResponse(messages=[response_message])
+            return AgentResponse(messages=[response_message])
         
         # Get context from kwargs
         context = kwargs.get("context", {})
@@ -160,15 +161,27 @@ Be data-driven, factual, and transparent about uncertainty."""
         
         logger.info(
             "ForecasterAgent starting",
-            task=task[:200],
+            task_length=len(task),
             ticker=ticker,
             context_keys=list(context.keys())
         )
         
         # Determine which forecasting tool to use based on the task
-        tool_name = self._determine_tool_from_task(task)
+        planned_tools = context.get("planned_tools") or []
+        if planned_tools:
+            if len(planned_tools) != 1 or planned_tools[0] not in self.get_tools_info():
+                raise AgentExecutionError("The plan requested an unsupported forecasting tool")
+            tool_name = planned_tools[0]
+        else:
+            tool_name = self._determine_tool_from_task(task)
         
         logger.info(f"Using forecasting tool: {tool_name}")
+
+        sources = (
+            context.get("session_context") or context.get("dependency_artifacts") or context.get("artifacts") or []
+        )
+        if not any(isinstance(item, dict) and (item.get("content") or item.get("output")) for item in sources):
+            raise DataUnavailableError("research")
         
         # Build analysis prompt based on tool and available data
         prompt = self._build_forecast_prompt(task, ticker, tool_name, context)
@@ -220,10 +233,8 @@ Be data-driven, factual, and transparent about uncertainty."""
             return self._create_response(result_text)
             
         except Exception as e:
-            logger.error("Forecaster agent execution failed", error=str(e), ticker=ticker)
-            return self._create_response(
-                f"Forecast analysis failed for {ticker}: {str(e)}"
-            )
+            logger.error("Forecaster agent execution failed", error_type=type(e).__name__, ticker=ticker)
+            raise AgentExecutionError(f"Forecast analysis failed for {ticker}: {e}") from e
     
     def _determine_tool_from_task(self, task: str) -> str:
         """Determine which forecasting tool to use based on the task."""
@@ -233,10 +244,10 @@ Be data-driven, factual, and transparent about uncertainty."""
             return "analyze_positive_developments"
         elif "concern" in task_lower or "risk" in task_lower or "negative" in task_lower:
             return "analyze_potential_concerns"
-        elif "predict" in task_lower or "forecast" in task_lower or "movement" in task_lower or "price" in task_lower:
-            return "predict_stock_movement"
         elif "technical" in task_lower:
             return "technical_forecast"
+        elif "predict" in task_lower or "forecast" in task_lower or "movement" in task_lower or "price" in task_lower:
+            return "predict_stock_movement"
         else:
             # Default to prediction
             return "predict_stock_movement"
@@ -281,8 +292,7 @@ Be data-driven, factual, and transparent about uncertainty."""
                 type=artifact.get("type"),
                 agent=artifact.get("agent"),
                 tools=artifact.get("tools"),
-                action_preview=artifact.get("action", "")[:100] if artifact.get("action") else "",
-                content_preview=artifact.get("content", "")[:200] if artifact.get("content") else "No content"
+                has_content=bool(artifact.get("content")),
             )
         
         # Extract data from ALL previous steps
@@ -291,6 +301,7 @@ Be data-driven, factual, and transparent about uncertainty."""
         stock_data = None
         company_data = None
         fundamentals_data = None
+        technical_data = None
         
         for artifact in session_context:
             content = artifact.get("content", "")
@@ -327,6 +338,10 @@ Be data-driven, factual, and transparent about uncertainty."""
             if "fundamental" in agent.lower() or "earnings" in agent.lower():
                 fundamentals_data = content
                 logger.info(f"✓ Found fundamentals data from step {step_order} ({agent})")
+            if "technical" in agent.lower() or any(
+                tool in {"indicators", "price_data", "chart_patterns"} for tool in tools_used
+            ):
+                technical_data = content
         
         logger.info(
             "Data extraction summary from session context",
@@ -418,19 +433,33 @@ Stock Ticker: {ticker}
 ### Stock Data:
 {stock_data or 'No stock data available'}
 
+### Technical Analysis:
+{technical_data or 'No technical analysis available'}
+
 ---
 
-Based on all the data above, make a rough prediction for {ticker}'s stock price movement for the NEXT WEEK.
+Using ONLY the data above, produce a scenario analysis for {ticker}. Do NOT predict a price move,
+percentage change, time-bound price forecast or price target, and do not give Buy/Hold/Sell calls.
 
-Your prediction should include:
-1. Direction: up or down
-2. Magnitude: percentage range (e.g., up 2-5%, down 1-3%)
-3. Key factors: 2-3 main reasons supporting your prediction
-4. Confidence level: high/medium/low
-5. Summary: 2-3 sentence rationale
-
-Be realistic and conservative. Focus on short-term (1 week) movement based on the available data."""
+1. **Bull scenario** - 2-3 factors, each citing the supplied source it comes from.
+2. **Bear scenario** - 2-3 factors, each citing the supplied source it comes from.
+3. **Valuation context** - only multiples/ranges that appear in the data above, with the stated uncertainty
+   bounds and assumptions; say "not available" if none are supplied.
+4. **Evidence gaps** - what data is missing and how that limits the analysis.
+5. **Disclosure** - informational analysis only; not investment advice."""
         
+        elif tool_name == "technical_forecast":
+            if not technical_data:
+                raise DataUnavailableError("technicals")
+            prompt = f"""Task: {task}
+
+Stock ticker: {ticker}
+Technical analysis supplied by a prior research step:
+{technical_data}
+
+Use only this supplied evidence to describe technical scenarios and limitations.
+Do not predict prices or percentages, and do not invent indicators or recommendations."""
+
         else:
             # Default prompt
             prompt = f"""Task: {task}
@@ -445,112 +474,3 @@ Available data from previous analysis steps:
 Provide your forecast analysis based on the task requirements and available data."""
         
         return prompt
-    
-    async def _execute_llm(self, prompt: str, session_id: Optional[str] = None) -> str:
-        """Execute LLM call using agent_framework's AzureAIAgentClient."""
-        if not self.chat_client:
-            logger.warning("No chat client configured, returning simulated response")
-            return f"[Simulated Forecast Analysis]\n{prompt}"
-        
-        import time
-        start_time = time.time()
-
-        logger.info("Calling Azure AI via agent_framework", model=self.model, prompt_length=len(prompt))
-
-        # Use Microsoft Agent Framework's chat client
-        from agent_framework import ChatMessage, Role
-        
-        messages = [
-            ChatMessage(role=Role.SYSTEM, text=self.system_prompt),
-            ChatMessage(role=Role.USER, text=prompt)
-        ]
-        
-        response = await self.chat_client.get_response(
-            messages=messages,
-            max_tokens=1500,
-            store=True,
-            conversation_id=session_id,
-            metadata={"maf_agent": self.name},
-        )
-        
-        duration = time.time() - start_time
-        logger.info(
-            "Azure AI response received",
-            model=self.model,
-            duration_seconds=round(duration, 2),
-            response_length=len(response.text) if response.text else 0
-        )
-        
-        return response.text
-    
-    def _normalize_messages(self, messages):
-        """Normalize messages to a list of ChatMessage objects."""
-        if messages is None:
-            return []
-        
-        if isinstance(messages, str):
-            return [ChatMessage(role=Role.USER, contents=[TextContent(text=messages)])]
-        
-        if isinstance(messages, ChatMessage):
-            return [messages]
-        
-        if isinstance(messages, list):
-            normalized = []
-            for msg in messages:
-                if isinstance(msg, str):
-                    normalized.append(ChatMessage(role=Role.USER, contents=[TextContent(text=msg)]))
-                elif isinstance(msg, ChatMessage):
-                    normalized.append(msg)
-            return normalized
-        
-        return []
-    
-    def _create_response(self, text: str) -> AgentRunResponse:
-        """Create agent response following MAF pattern."""
-        message = ChatMessage(
-            role=Role.ASSISTANT,
-            contents=[TextContent(text=text)]
-        )
-        return AgentRunResponse(messages=[message])
-    
-    async def run_stream(
-        self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
-        *,
-        thread: AgentThread | None = None,
-        **kwargs: Any
-    ) -> AsyncIterable[AgentRunResponseUpdate]:
-        """
-        Execute the agent and yield streaming response updates (MAF required method).
-        """
-        response = await self.run(messages, thread=thread, **kwargs)
-        
-        for message in response.messages:
-            if message.contents:
-                for content in message.contents:
-                    if isinstance(content, TextContent):
-                        yield AgentRunResponseUpdate(
-                            contents=[content],
-                            role=Role.ASSISTANT
-                        )
-    
-    async def process(self, task: str, context: Dict[str, Any] = None, session_id: Optional[str] = None) -> str:
-        """Legacy method for YAML-based workflow compatibility."""
-        context = context or {}
-        logger.info(
-            "ForecasterAgent.process() called",
-            task=task[:100] if task else "None",
-            context_keys=list(context.keys()),
-            ticker=context.get('ticker'),
-            session_id=session_id,
-            agent_name=self.name
-        )
-        
-        response = await self.run(messages=task, thread=None, ticker=context.get('ticker'), context=context, session_id=session_id)
-        result = response.messages[-1].text if response.messages else ""
-        logger.info(
-            "ForecasterAgent.process() completed",
-            result_length=len(result),
-            agent_name=self.name
-        )
-        return result

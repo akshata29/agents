@@ -1,3 +1,2 @@
-echo Starting Frontend...
-cd d:\repos\agent_foundation\finagent_dynamic_app\frontend
-npm run dev
+@echo off
+pwsh -NoProfile -File "%~dp0frontend\start.ps1"

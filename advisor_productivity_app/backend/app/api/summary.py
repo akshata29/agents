@@ -1,545 +1,288 @@
+"""Summary endpoints (REST + WebSocket): persona summaries and action items from the **redacted** session transcript.
+
+* Summaries are built from the transcript the server already holds for the caller's session (Speech -> managed PII
+  redaction -> text). A client may send ``transcript_segments`` only as a fallback when the server holds none; those are
+  redacted server-side first (denied with 503 ``pii_redaction_unavailable`` when the managed service is unavailable).
+* Client-supplied ``sentiment_data`` / ``recommendations`` are ignored: model input is server-held, redacted-derived
+  state only. Recommendation drafts are included only after approval (a later phase), never as drafts.
+* Summaries are AI-generated drafts for human review (``metadata.human_review_required``), not records of advice.
+* Everything is bound to the authenticated principal's session (403/404 for other owners' sessions).
 """
-Summary API Router
 
-WebSocket and REST endpoints for investment session summarization.
-Integrates with transcription, sentiment, and recommendation data.
-"""
+from __future__ import annotations
 
-import asyncio
-import json
-from typing import Dict, Any, Optional, List
-from datetime import datetime
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends, Query, Body
-from fastapi.responses import JSONResponse
 import structlog
+from fastapi import APIRouter, Body, Depends, Query, WebSocket
+from pydantic import BaseModel, ConfigDict, Field
 
-from ..infra.settings import get_settings
-from ..agents.summarization_agent import InvestmentSummarizationAgent
-from ..models.task_models import SessionSummary
-from ..models.persistence_models import AdvisorSession
-from ..persistence.cosmos_memory import CosmosMemoryStore
+from ..agents.summarization_agent import PERSONAS
+from ..auth import require_user
+from ..errors import SessionNotFound, http_errors
+from ..services.orchestration_service import OrchestrationService, get_service
+from ..ws_support import Responder, SessionSocketRegistry, error_event, now_iso, plain_error, serve_socket
 
 logger = structlog.get_logger(__name__)
 
-router = APIRouter(prefix="/summary", tags=["summary"])
+router = APIRouter(prefix="/summary", tags=["summary"], dependencies=[Depends(require_user)])
 
 
-# In-memory storage (fallback for non-persisted data)
-session_summaries: Dict[str, Dict[str, Any]] = {}
-active_connections: Dict[str, WebSocket] = {}
+class SummaryWebSocketManager(SessionSocketRegistry):
+    """Live summary sockets, one per session. Summaries themselves live in the session state of the service."""
 
-# Cosmos DB store
-cosmos_store: Optional[CosmosMemoryStore] = None
+    def __init__(self) -> None:
+        super().__init__("summary")
 
-
-async def get_cosmos_store() -> CosmosMemoryStore:
-    """Get or initialize Cosmos DB store."""
-    global cosmos_store
-    
-    if cosmos_store is None:
-        settings = get_settings()
-        cosmos_store = CosmosMemoryStore(
-            endpoint=settings.COSMOSDB_ENDPOINT,
-            database_name=settings.COSMOSDB_DATABASE,
-            container_name=settings.COSMOSDB_CONTAINER,
-            user_id="default_advisor",
-            tenant_id=settings.azure_tenant_id,
-            client_id=settings.azure_client_id,
-            client_secret=settings.azure_client_secret
-        )
-        await cosmos_store.initialize()
-    
-    return cosmos_store
-
-class SummaryWebSocketManager:
-    """Manages WebSocket connections for summarization."""
-    
-    def __init__(self, agent: InvestmentSummarizationAgent):
-        self.agent = agent
-        self.active_connections: Dict[str, WebSocket] = {}
-        logger.info("SummaryWebSocketManager initialized")
-    
-    async def connect(self, websocket: WebSocket, session_id: str):
-        """Accept new WebSocket connection."""
-        await websocket.accept()
-        self.active_connections[session_id] = websocket
-        logger.info(f"Summary WebSocket connected", session_id=session_id)
-    
-    def disconnect(self, session_id: str):
-        """Remove WebSocket connection."""
-        if session_id in self.active_connections:
-            del self.active_connections[session_id]
-            logger.info(f"Summary WebSocket disconnected", session_id=session_id)
-    
-    async def send_summary_update(
-        self,
-        session_id: str,
-        message: Dict[str, Any]
-    ):
-        """Send summary update to connected client."""
-        if session_id in self.active_connections:
-            try:
-                await self.active_connections[session_id].send_json(message)
-                logger.debug(f"Summary update sent", session_id=session_id)
-            except Exception as e:
-                logger.error(f"Failed to send summary update", error=str(e))
-    
-    async def generate_and_stream_summary(
-        self,
-        session_id: str,
-        transcript_segments: List[Dict[str, Any]],
-        sentiment_data: Optional[Dict[str, Any]] = None,
-        recommendations: Optional[Dict[str, Any]] = None,
-        summary_type: str = "detailed",
-        persona: str = "advisor"
-    ):
-        """Generate summary and stream progress."""
-        try:
-            # Send started event
-            await self.send_summary_update(session_id, {
-                "type": "summary_started",
-                "session_id": session_id,
-                "summary_type": summary_type,
-                "persona": persona,
-                "timestamp": datetime.utcnow().isoformat()
-            })
-            
-            # Generate summary
-            result = await self.agent.generate_session_summary(
-                transcript_segments=transcript_segments,
-                sentiment_data=sentiment_data,
-                recommendations=recommendations,
-                session_id=session_id,
-                summary_type=summary_type,
-                persona=persona
-            )
-            
-            # Store summary
-            if session_id not in session_summaries:
-                session_summaries[session_id] = {}
-            
-            session_summaries[session_id][persona] = result
-            
-            # Send completed event
-            await self.send_summary_update(session_id, {
-                "type": "summary_completed",
-                "session_id": session_id,
-                "persona": persona,
-                "summary": result,
-                "timestamp": datetime.utcnow().isoformat()
-            })
-            
-            logger.info(
-                f"Summary generated and sent",
-                session_id=session_id,
-                persona=persona
-            )
-            
-        except Exception as e:
-            logger.error(f"Error generating summary", error=str(e), exc_info=True)
-            await self.send_summary_update(session_id, {
-                "type": "summary_error",
-                "session_id": session_id,
-                "error": str(e),
-                "timestamp": datetime.utcnow().isoformat()
-            })
+    async def send_summary_update(self, session_id: str, message: Dict[str, Any]) -> bool:
+        """Push a summary event to the session's socket (no-op when none is connected)."""
+        return await self.send(session_id, message)
 
 
-# Initialize agent and manager
-settings = get_settings()
-summarization_agent = InvestmentSummarizationAgent(settings)
-ws_manager = SummaryWebSocketManager(summarization_agent)
+# Global manager instance
+ws_manager = SummaryWebSocketManager()
 
 
-@router.websocket("/ws/{session_id}")
-async def summary_websocket(websocket: WebSocket, session_id: str):
-    """
-    WebSocket endpoint for real-time summary generation.
-    
-    Messages from client:
-    - {"action": "generate_summary", "transcript_segments": [...], "sentiment_data": {...}, "recommendations": {...}, "summary_type": "detailed", "persona": "advisor"}
-    - {"action": "generate_all_personas", "transcript_segments": [...], "sentiment_data": {...}, "recommendations": {...}}
-    - {"action": "extract_actions", "transcript_segments": [...]}
-    
-    Messages to client:
-    - {"type": "summary_started", ...}
-    - {"type": "summary_completed", "summary": {...}}
-    - {"type": "summary_error", "error": "..."}
-    """
-    await ws_manager.connect(websocket, session_id)
-    
+class TranscriptRequest(BaseModel):
+    """Request bodies of the summary endpoints. Unknown fields (``sentiment_data``, ``recommendations`` ...) are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    transcript_segments: List[Dict[str, Any]] = Field(default_factory=list, max_length=500)
+    summary_type: Optional[str] = Field(default=None, max_length=32)
+    persona: Optional[str] = Field(default=None, max_length=32)
+
+
+def _segments(message: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw = message.get("transcript_segments")
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _text(value: Any, default: Optional[str] = None) -> Optional[str]:
+    return value if isinstance(value, str) and value else default
+
+
+async def _stream_summary(
+    service: OrchestrationService,
+    reply: Responder,
+    owner: str,
+    session_id: str,
+    persona: str,
+    summary_type: Optional[str],
+) -> None:
+    """One persona summary of the (already held) transcript, with the started / completed / error events."""
+    await reply(
+        {
+            "type": "summary_started",
+            "session_id": session_id,
+            "summary_type": summary_type or service.runtime.settings.default_summary_type,
+            "persona": persona,
+            "timestamp": now_iso(),
+        }
+    )
     try:
-        while True:
-            # Receive message
-            message = await websocket.receive_json()
-            action = message.get("action")
-            
-            if action == "generate_summary":
-                # Generate single persona summary
-                transcript_segments = message.get("transcript_segments", [])
-                sentiment_data = message.get("sentiment_data")
-                recommendations = message.get("recommendations")
-                summary_type = message.get("summary_type", "detailed")
-                persona = message.get("persona", "advisor")
-                
-                if not transcript_segments:
-                    await websocket.send_json({
-                        "type": "error",
-                        "error": "No transcript segments provided"
-                    })
-                    continue
-                
-                # Generate in background
-                asyncio.create_task(
-                    ws_manager.generate_and_stream_summary(
-                        session_id=session_id,
-                        transcript_segments=transcript_segments,
-                        sentiment_data=sentiment_data,
-                        recommendations=recommendations,
-                        summary_type=summary_type,
-                        persona=persona
-                    )
-                )
-            
-            elif action == "generate_all_personas":
-                # Generate summaries for all personas
-                transcript_segments = message.get("transcript_segments", [])
-                sentiment_data = message.get("sentiment_data")
-                recommendations = message.get("recommendations")
-                
-                if not transcript_segments:
-                    await websocket.send_json({
-                        "type": "error",
-                        "error": "No transcript segments provided"
-                    })
-                    continue
-                
-                # Generate all personas in background
-                for persona in ["advisor", "compliance", "client", "general"]:
-                    asyncio.create_task(
-                        ws_manager.generate_and_stream_summary(
-                            session_id=session_id,
-                            transcript_segments=transcript_segments,
-                            sentiment_data=sentiment_data,
-                            recommendations=recommendations,
-                            summary_type="detailed",
-                            persona=persona
-                        )
-                    )
-            
-            elif action == "extract_actions":
-                # Extract action items
-                transcript_segments = message.get("transcript_segments", [])
-                
-                if not transcript_segments:
-                    await websocket.send_json({
-                        "type": "error",
-                        "error": "No transcript segments provided"
-                    })
-                    continue
-                
+        summary = await service.generate_single_summary(
+            owner, session_id, summary_type=summary_type, persona=persona
+        )
+    except Exception as exc:  # noqa: BLE001 - reported as a content-free code
+        event = error_event(exc, log_event="summary.ws_generate_failed")
+        event.update({"type": "summary_error", "session_id": session_id, "persona": persona})
+        await reply(event)
+        return
+    await reply(
+        {
+            "type": "summary_completed",
+            "session_id": session_id,
+            "persona": persona,
+            "summary": summary,
+            "timestamp": now_iso(),
+        }
+    )
+
+
+# ------------------------------------------------------------------------------------------------ WebSocket
+@router.websocket("/ws/{session_id}")
+async def summary_websocket(websocket: WebSocket, session_id: str, owner: str = Depends(require_user)) -> None:
+    """Summaries for the caller's own session.
+
+    Client sends ``{"action": "generate_summary", "summary_type": "detailed", "persona": "advisor"}``,
+    ``{"action": "generate_all_personas"}`` or ``{"action": "extract_actions"}``; ``transcript_segments`` is only used
+    when the server holds no transcript for the session (and is redacted first). ``sentiment_data`` and
+    ``recommendations`` are ignored.
+    Server sends ``summary_started``, ``summary_completed`` (``persona``, ``summary``), ``summary_error``,
+    ``action_items_extracted`` and content-free ``error`` events.
+    """
+
+    async def handle(service: OrchestrationService, message: Dict[str, Any], reply: Responder) -> None:
+        action = message.get("action")
+        if action in ("generate_summary", "generate_all_personas", "extract_actions"):
+            # Adopt a client transcript at most once, before any concurrent work starts (denied without managed redaction).
+            await service.ensure_transcript(owner, session_id, _segments(message))
+        if action == "generate_summary":
+            persona = _text(message.get("persona"), service.runtime.settings.default_summary_persona) or "advisor"
+            summary_type = _text(message.get("summary_type"))
+            reply.spawn(_stream_summary(service, reply, owner, session_id, persona, summary_type))
+        elif action == "generate_all_personas":
+            for persona in PERSONAS:
+                reply.spawn(_stream_summary(service, reply, owner, session_id, persona, "detailed"))
+        elif action == "extract_actions":
+
+            async def extract() -> None:
                 try:
-                    action_items = await summarization_agent.extract_action_items(
-                        transcript_segments=transcript_segments
-                    )
-                    
-                    await websocket.send_json({
+                    items = await service.extract_actions(owner, session_id)
+                except Exception as exc:  # noqa: BLE001 - reported as a content-free code
+                    await reply(error_event(exc, log_event="summary.ws_actions_failed"))
+                    return
+                await reply(
+                    {
                         "type": "action_items_extracted",
                         "session_id": session_id,
-                        "action_items": action_items,
-                        "timestamp": datetime.utcnow().isoformat()
-                    })
-                except Exception as e:
-                    await websocket.send_json({
-                        "type": "error",
-                        "error": str(e)
-                    })
-            
-            else:
-                await websocket.send_json({
-                    "type": "error",
-                    "error": f"Unknown action: {action}"
-                })
-    
-    except WebSocketDisconnect:
-        ws_manager.disconnect(session_id)
-        logger.info(f"Summary WebSocket disconnected", session_id=session_id)
-    except Exception as e:
-        logger.error(f"Summary WebSocket error", error=str(e), exc_info=True)
-        ws_manager.disconnect(session_id)
+                        "action_items": items,
+                        "timestamp": now_iso(),
+                    }
+                )
+
+            reply.spawn(extract())
+        else:
+            await reply(plain_error("unknown_action", "Unknown action"))
+
+    await serve_socket(websocket, ws_manager, session_id, owner, handle)
 
 
+# ----------------------------------------------------------------------------------------------------- REST
 @router.post("/generate/{session_id}")
 async def generate_summary(
     session_id: str,
-    request_body: Dict[str, Any] = Body(...)
-):
-    """
-    Generate session summary via REST API.
-    
-    Request body:
-    {
-        "transcript_segments": [...],
-        "sentiment_data": {...},
-        "recommendations": {...},
-        "summary_type": "detailed",
-        "persona": "advisor"
-    }
-    """
-    try:
-        transcript_segments = request_body.get("transcript_segments", [])
-        sentiment_data = request_body.get("sentiment_data")
-        recommendations = request_body.get("recommendations")
-        summary_type = request_body.get("summary_type", "detailed")
-        persona = request_body.get("persona", "advisor")
-        
-        if not transcript_segments:
-            raise HTTPException(status_code=400, detail="No transcript segments provided")
-        
-        # Generate summary
-        result = await summarization_agent.generate_session_summary(
-            transcript_segments=transcript_segments,
-            sentiment_data=sentiment_data,
-            recommendations=recommendations,
-            session_id=session_id,
-            summary_type=summary_type,
-            persona=persona
+    request: TranscriptRequest = Body(default_factory=TranscriptRequest),
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """One persona summary of the caller's session."""
+    with http_errors("summary.generate_failed"):
+        return await service.generate_single_summary(
+            owner,
+            session_id,
+            client_segments=request.transcript_segments,
+            summary_type=request.summary_type,
+            persona=request.persona,
         )
-        
-        # Store summary
-        if session_id not in session_summaries:
-            session_summaries[session_id] = {}
-        
-        session_summaries[session_id][persona] = result
-        
-        return JSONResponse(content=result)
-    
-    except Exception as e:
-        logger.error(f"Error generating summary", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/generate-all-personas/{session_id}")
 async def generate_all_persona_summaries(
     session_id: str,
-    request_body: Dict[str, Any] = Body(...)
-):
-    """
-    Generate summaries for all personas in parallel and save session to Cosmos DB.
-    
-    Request body:
-    {
-        "transcript_segments": [...],
-        "sentiment_data": {...},
-        "recommendations": {...}
-    }
-    """
-    try:
-        transcript_segments = request_body.get("transcript_segments", [])
-        sentiment_data = request_body.get("sentiment_data")
-        recommendations = request_body.get("recommendations")
-        
-        if not transcript_segments:
-            raise HTTPException(status_code=400, detail="No transcript segments provided")
-        
-        # Generate all persona summaries
-        results = await summarization_agent.generate_persona_summaries(
-            transcript_segments=transcript_segments,
-            sentiment_data=sentiment_data,
-            recommendations=recommendations,
-            session_id=session_id
-        )
-        
-        # Store all summaries in memory
-        session_summaries[session_id] = results
-        
-        # Save session to Cosmos DB
-        try:
-            store = await get_cosmos_store()
-            
-            # Calculate session metrics
-            total_words = sum(len(seg.get("text", "").split()) for seg in transcript_segments)
-            exchange_count = len(transcript_segments)
-            
-            # Extract client/advisor names if available
-            client_name = None
-            advisor_name = None
-            for seg in transcript_segments:
-                speaker = seg.get("speaker", "").lower()
-                if "client" in speaker or "unknown" in speaker:
-                    # Try to extract name from early transcript
-                    pass
-                elif "advisor" in speaker:
-                    pass
-            
-            # Extract investment readiness from sentiment
-            investment_readiness_score = None
-            risk_tolerance = None
-            key_phrases = []
-            if sentiment_data:
-                if isinstance(sentiment_data.get("investment_readiness"), dict):
-                    investment_readiness_score = sentiment_data["investment_readiness"].get("score")
-                if isinstance(sentiment_data.get("risk_tolerance"), dict):
-                    risk_tolerance = sentiment_data["risk_tolerance"].get("level")
-                key_phrases = sentiment_data.get("key_phrases", [])
-            
-            # Count decisions and actions from summaries
-            decisions_count = 0
-            action_items_count = 0
-            for persona_data in results.values():
-                if isinstance(persona_data, dict):
-                    decisions_count = max(decisions_count, len(persona_data.get("decisions_made", [])))
-                    action_items_count = max(action_items_count, len(persona_data.get("action_items", [])))
-            
-            # Create AdvisorSession model
-            session = AdvisorSession(
-                session_id=session_id,
-                user_id="default_advisor",
-                created_at=datetime.utcnow(),
-                started_at=datetime.utcnow(),
-                ended_at=datetime.utcnow(),
-                status="completed",
-                transcript=transcript_segments,
-                total_words=total_words,
-                exchange_count=exchange_count,
-                sentiment_data=sentiment_data,
-                recommendations=recommendations,
-                summaries=results,
-                client_name=client_name,
-                advisor_name=advisor_name,
-                investment_readiness_score=investment_readiness_score,
-                risk_tolerance=risk_tolerance,
-                key_phrases=key_phrases[:10] if key_phrases else [],
-                decisions_count=decisions_count,
-                action_items_count=action_items_count
-            )
-            
-            await store.save_session(session)
-            logger.info(
-                "Session saved to Cosmos DB",
-                session_id=session_id,
-                exchange_count=exchange_count,
-                total_words=total_words
-            )
-            
-        except Exception as db_error:
-            # Log but don't fail the request if DB save fails
-            logger.error(
-                "Failed to save session to Cosmos DB",
-                error=str(db_error),
-                session_id=session_id
-            )
-        
-        return JSONResponse(content=results)
-    
-    except Exception as e:
-        logger.error(f"Error generating multi-persona summaries", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    request: TranscriptRequest = Body(default_factory=TranscriptRequest),
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Dict[str, Any]]:
+    """Summaries for every persona (``{advisor, compliance, client, general}``); the redacted session is then saved."""
+    with http_errors("summary.generate_all_failed"):
+        return await service.generate_all_personas(owner, session_id, client_segments=request.transcript_segments)
 
 
 @router.post("/extract-actions/{session_id}")
 async def extract_action_items_endpoint(
     session_id: str,
-    request_body: Dict[str, Any] = Body(...)
-):
-    """
-    Extract action items from transcript.
-    
-    Request body:
-    {
-        "transcript_segments": [...]
-    }
-    """
-    try:
-        transcript_segments = request_body.get("transcript_segments", [])
-        
-        if not transcript_segments:
-            raise HTTPException(status_code=400, detail="No transcript segments provided")
-        
-        action_items = await summarization_agent.extract_action_items(
-            transcript_segments=transcript_segments
-        )
-        
-        return JSONResponse(content={"action_items": action_items})
-    
-    except Exception as e:
-        logger.error(f"Error extracting action items", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    request: TranscriptRequest = Body(default_factory=TranscriptRequest),
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Action items from the caller's session transcript."""
+    with http_errors("summary.actions_failed"):
+        items = await service.extract_actions(owner, session_id, client_segments=request.transcript_segments)
+        return {"action_items": items}
 
 
 @router.get("/session/{session_id}")
 async def get_session_summaries(
     session_id: str,
-    persona: Optional[str] = Query(None, description="Filter by persona")
-):
-    """
-    Get stored summaries for a session.
-    
-    Query params:
-    - persona: Optional filter for specific persona (advisor, compliance, client, general)
-    """
-    if session_id not in session_summaries:
-        raise HTTPException(status_code=404, detail=f"No summaries found for session {session_id}")
-    
-    summaries = session_summaries[session_id]
-    
-    if persona:
-        if persona not in summaries:
-            raise HTTPException(status_code=404, detail=f"No {persona} summary found for session {session_id}")
-        return JSONResponse(content=summaries[persona])
-    
-    return JSONResponse(content=summaries)
+    persona: Optional[str] = Query(None, description="Filter by persona"),
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Stored summaries of the caller's session, optionally one persona."""
+    with http_errors("summary.read_failed"):
+        summaries = service.stored_summaries(owner, session_id)
+        if not summaries:
+            raise SessionNotFound("no_summaries")
+        if persona:
+            if persona not in summaries:
+                raise SessionNotFound("persona_not_found")
+            return summaries[persona]
+        return summaries
 
 
 @router.get("/session/{session_id}/personas/{persona}")
 async def get_persona_summary(
     session_id: str,
-    persona: str
-):
-    """Get summary for specific persona."""
-    if session_id not in session_summaries:
-        raise HTTPException(status_code=404, detail=f"No summaries found for session {session_id}")
-    
-    if persona not in session_summaries[session_id]:
-        raise HTTPException(status_code=404, detail=f"No {persona} summary found for session {session_id}")
-    
-    return JSONResponse(content=session_summaries[session_id][persona])
+    persona: str,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, Any]:
+    """Stored summary of one persona."""
+    with http_errors("summary.read_failed"):
+        summaries = service.stored_summaries(owner, session_id)
+        if persona not in summaries:
+            raise SessionNotFound("persona_not_found")
+        return summaries[persona]
 
 
 @router.get("/sessions")
-async def list_sessions():
-    """List all sessions with summaries."""
-    return JSONResponse(content={
-        "sessions": list(session_summaries.keys()),
-        "count": len(session_summaries)
-    })
+async def list_sessions(
+    owner: str = Depends(require_user), service: OrchestrationService = Depends(get_service)
+) -> Dict[str, Any]:
+    """The caller's sessions that hold summaries."""
+    with http_errors("summary.list_failed"):
+        sessions = [item["session_id"] for item in service.list_summary_sessions(owner)]
+        return {"sessions": sessions, "count": len(sessions)}
 
 
 @router.delete("/session/{session_id}")
-async def delete_session_summaries(session_id: str):
-    """Delete all summaries for a session."""
-    if session_id not in session_summaries:
-        raise HTTPException(status_code=404, detail=f"No summaries found for session {session_id}")
-    
-    del session_summaries[session_id]
-    
-    return JSONResponse(content={"message": f"Summaries deleted for session {session_id}"})
+async def delete_session_summaries(
+    session_id: str,
+    owner: str = Depends(require_user),
+    service: OrchestrationService = Depends(get_service),
+) -> Dict[str, str]:
+    """Delete the stored summaries of the caller's session (the persisted history record is unaffected)."""
+    with http_errors("summary.delete_failed"):
+        if not service.stored_summaries(owner, session_id):
+            raise SessionNotFound("no_summaries")
+        await service.clear_summaries(owner, session_id)
+        return {"message": f"Summaries deleted for session {session_id}"}
 
 
 @router.get("/capabilities")
-async def get_capabilities():
-    """Get summarization agent capabilities."""
-    return JSONResponse(content=summarization_agent.get_capabilities())
+async def get_capabilities(service: OrchestrationService = Depends(get_service)) -> Dict[str, Any]:
+    """Static description of the summarization agent (no session data)."""
+    with http_errors("summary.capabilities_failed"):
+        return service.runtime.summary.get_capabilities()
 
 
 @router.get("/health")
-async def health_check():
-    """Health check endpoint."""
-    return JSONResponse(content={
-        "status": "healthy",
-        "agent": summarization_agent.name,
-        "active_connections": len(ws_manager.active_connections),
-        "stored_sessions": len(session_summaries),
-        "timestamp": datetime.utcnow().isoformat()
-    })
+async def health_check(
+    owner: str = Depends(require_user), service: OrchestrationService = Depends(get_service)
+) -> Dict[str, Any]:
+    """Liveness plus the caller's own counters (no other users' activity is visible)."""
+    with http_errors("summary.health_failed"):
+        return {
+            "status": "healthy",
+            "agent": "investment_summarization",
+            "model_ready": service.runtime.llm is not None,
+            "active_connections": len(ws_manager.active_connections),
+            "stored_sessions": len(service.list_summary_sessions(owner)),
+            "timestamp": now_iso(),
+        }
+
+
+__all__ = [
+    "SummaryWebSocketManager",
+    "delete_session_summaries",
+    "extract_action_items_endpoint",
+    "generate_all_persona_summaries",
+    "generate_summary",
+    "get_persona_summary",
+    "get_session_summaries",
+    "list_sessions",
+    "router",
+    "ws_manager",
+]

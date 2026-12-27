@@ -43,7 +43,7 @@ export default function Dashboard() {
             />
           </div>
           <div className="mt-4 text-xs text-slate-500">
-            {health?.workflow_engine === 'ready' ? 'Workflow Engine Ready' : 'Initializing...'}
+            {health?.workflow_engine === 'ready' ? 'Research Service Ready' : 'Initializing...'}
           </div>
         </div>
       </div>

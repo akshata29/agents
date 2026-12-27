@@ -1,3 +1,2 @@
-echo Starting Backend...
-cd d:\repos\agent_foundation\finagent_dynamic_app\backend
-python -m uvicorn app.main:app --reload  --log-level debug
+@echo off
+pwsh -NoProfile -File "%~dp0backend\start.ps1"

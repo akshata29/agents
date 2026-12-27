@@ -129,3 +129,18 @@ finagent_dynamic_app/backend_dotnet/src/FinAgent.Backend/obj/*
 finagent_dynamic_app/backend_dotnet/tests/FinAgent.Backend.Tests/bin/*
 finagent_dynamic_app/backend_dotnet/tests/FinAgent.Backend.Tests/obj/*
 finagent_dynamic_app/backend_dotnet/src/FinAgent.Backend/appsettings.Development.json
+
+# Squad P00 environments and caches
+.venv-maf128/
+.venv-legacy/
+.venv-*/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+.finagent-checkpoints/
+
+# Local deployment evidence and run artifacts
+/.copilot-tracking/
+/docs/architecture/model-deployment-inventory.md
+/docs/architecture/m365-workiq-channel-readiness.md
+/outputs/iq-layer-grounding-and-data-catalog.md

@@ -1,490 +1,259 @@
-"""
-Planner Agent for Advisor Productivity
+"""Planner for the advisor productivity workflow (GA, P02-T04).
 
-Orchestrates the workflow of all agents to analyze advisor-client conversations.
-Manages dependencies, execution order, and data flow between agents.
+A deliberately **deterministic** planner: the workflow templates are fixed, reviewable data, so no model is called to
+produce them. The previous implementation reported steps as "completed" after sleeping/simulating them; this version only
+*plans* (``status: "planned"``) and never claims a step was executed. Execution is performed by
+:class:`~app.services.orchestration_service.OrchestrationService`.
+
+Data order (COND-PRIV-02) is part of every plan and is validated by :func:`validate_plan`:
+
+    transcription (Azure AI Speech) -> pii_redaction (managed Azure AI Language PII) -> {sentiment, entity_pii, summary}
+
+No LLM-facing step may depend directly on ``transcription``. Recommendations are on-demand only, are bound to the
+advisor-confirmed structured profile (``requires: confirmed_client_profile``) and do not depend on sentiment (COND-RAI-02).
 """
 
-from typing import Any, Dict, List, Optional, AsyncIterator
-import asyncio
-from datetime import datetime
+from __future__ import annotations
+
+from typing import Any, AsyncIterator, Dict, List, Optional
+
 import structlog
 
-from agent_framework import BaseAgent
-from ..infra.settings import Settings
+from .common import utc_now_iso
 
 logger = structlog.get_logger(__name__)
 
+TRANSCRIPTION = "transcription"
+PII_REDACTION = "pii_redaction"
+#: Steps that call a language model; each must be downstream of ``pii_redaction`` and never of raw ``transcription``.
+LLM_STEPS = frozenset({"sentiment", "entity_pii", "recommendations", "summary"})
+SUPPORTED_WORKFLOWS = ("standard_advisor_session", "compliance_review", "quick_analysis", "full_analysis")
 
-class PlannerAgent(BaseAgent):
-    """
-    Planner Agent that orchestrates the advisor productivity workflow.
-    
-    Standard workflow:
-    1. Speech Transcription (continuous, real-time)
-    2. Sentiment Analysis (triggered by transcript updates)
-    3. Entity/PII Extraction (triggered by transcript updates)
-    4. Recommendation Generation (on-demand or auto-triggered)
-    5. Session Summarization (triggered at session end)
-    
-    Capabilities:
-    - Workflow orchestration
-    - Agent dependency management
-    - Dynamic plan generation
-    - Progress tracking
-    - Error handling and recovery
-    """
-    
-    def __init__(self, settings: Settings):
-        super().__init__(
-            name="planner_agent",
-            description="Orchestrates advisor productivity workflow and manages agent execution",
-            settings=settings
-        )
+
+class PlanValidationError(ValueError):
+    """A workflow plan violates the data-order or recommendation-binding rules."""
+
+
+def _transcription_step(description: str = "Real-time speech transcription (Azure AI Speech, Entra auth)") -> Dict[str, Any]:
+    return {
+        "id": TRANSCRIPTION,
+        "agent": "speech_transcription",
+        "description": description,
+        "mode": "continuous",
+        "required": True,
+        "dependencies": [],
+        "output_handling": "raw text stays in process memory only and is handed only to pii_redaction",
+    }
+
+
+def _redaction_step() -> Dict[str, Any]:
+    return {
+        "id": PII_REDACTION,
+        "agent": "pii_redaction",
+        "description": "Managed Azure AI Language PII redaction (fail-closed: a failed segment is quarantined, never forwarded)",
+        "mode": "triggered",
+        "trigger": "transcription_update",
+        "required": True,
+        "dependencies": [TRANSCRIPTION],
+    }
+
+
+def _step(step_id: str, agent: str, description: str, *, mode: str, trigger: str, required: bool,
+          dependencies: List[str], **extra: Any) -> Dict[str, Any]:
+    step = {
+        "id": step_id,
+        "agent": agent,
+        "description": description,
+        "mode": mode,
+        "trigger": trigger,
+        "required": required,
+        "dependencies": dependencies,
+    }
+    step.update(extra)
+    return step
+
+
+def validate_plan(plan: Dict[str, Any]) -> None:
+    """Raise :class:`PlanValidationError` when a plan lets raw transcript reach an LLM step or couples recommendations to sentiment."""
+    steps = {step["id"]: step for step in plan.get("steps", [])}
+    for step_id, step in steps.items():
+        deps = set(step.get("dependencies", []))
+        unknown = deps - set(steps)
+        if unknown:
+            raise PlanValidationError(f"step {step_id} depends on unknown step(s) {sorted(unknown)}")
+        if step_id in LLM_STEPS:
+            if PII_REDACTION not in deps:
+                raise PlanValidationError(f"LLM step {step_id} must depend on {PII_REDACTION}")
+            if TRANSCRIPTION in deps:
+                raise PlanValidationError(f"LLM step {step_id} must not depend directly on {TRANSCRIPTION}")
+    recommendations = steps.get("recommendations")
+    if recommendations is not None:
+        if recommendations.get("mode") != "on_demand":
+            raise PlanValidationError("recommendations must be on_demand (no automatic trigger)")
+        if "sentiment" in recommendations.get("dependencies", []):
+            raise PlanValidationError("recommendations must not depend on sentiment")
+        if "confirmed_client_profile" not in recommendations.get("requires", []):
+            raise PlanValidationError("recommendations must require the confirmed client profile")
+
+
+class PlannerAgent:
+    """Deterministic workflow planner (no model, no simulated execution)."""
+
+    def __init__(self, settings: Optional[Any] = None) -> None:
         self.settings = settings
-        logger.info("PlannerAgent initialized")
-    
+        self.name = "planner_agent"
+        self.description = "Plans the advisor productivity workflow and its privacy-ordered agent dependencies"
+        logger.info("planner.initialized")
+
     def get_capabilities(self) -> Dict[str, Any]:
-        """Get agent capabilities."""
         return {
             "name": self.name,
             "description": self.description,
-            "version": "1.0.0",
-            "capabilities": [
-                "workflow_orchestration",
-                "agent_coordination",
-                "dynamic_planning",
-                "dependency_management",
-                "progress_tracking",
-                "error_recovery",
-                "session_management"
-            ],
-            "supported_workflows": [
-                "standard_advisor_session",
-                "compliance_review",
-                "quick_analysis",
-                "full_analysis"
-            ]
+            "version": "2.0.0",
+            "capabilities": ["workflow_planning", "dependency_validation", "privacy_order_enforcement"],
+            "supported_workflows": list(SUPPORTED_WORKFLOWS),
+            "uses_model": False,
+            "executes_steps": False,
+            "data_order": [TRANSCRIPTION, PII_REDACTION, "llm_agents"],
         }
-    
+
+    # ------------------------------------------------------------------------------------------ planning
     async def run(self, input_data: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Execute the planner agent.
-        
-        Args:
-            input_data: {
-                "workflow_type": "standard_advisor_session" | "compliance_review" | "quick_analysis" | "full_analysis",
-                "session_id": "session_xxx",
-                "transcript_text": "...",  # Optional: pre-loaded transcript
-                "auto_recommendations": bool,  # Default: False
-                "auto_summary": bool,  # Default: True
-                "enable_pii_detection": bool,  # Default: True
-            }
-        
-        Returns:
-            {
-                "plan": {...},
-                "status": "completed" | "in_progress" | "failed",
-                "steps_completed": [...],
-                "results": {...},
-                "errors": [...]
-            }
-        """
+        """Return the validated plan. Nothing is executed, so ``steps_completed`` is always empty."""
         try:
-            workflow_type = input_data.get("workflow_type", "standard_advisor_session")
-            session_id = input_data.get("session_id")
-            
-            if not session_id:
-                return {
-                    "error": "session_id is required",
-                    "status": "failed"
-                }
-            
-            # Generate execution plan
-            plan = self._generate_plan(workflow_type, input_data)
-            
-            logger.info(
-                "Executing workflow plan",
-                workflow_type=workflow_type,
-                session_id=session_id,
-                steps=len(plan["steps"])
-            )
-            
-            # Execute plan steps
-            results = await self._execute_plan(plan, input_data)
-            
-            return {
-                "plan": plan,
-                "status": results["status"],
-                "steps_completed": results["completed_steps"],
-                "results": results["step_results"],
-                "errors": results.get("errors", []),
-                "execution_time": results["execution_time"]
-            }
-        
-        except Exception as e:
-            logger.error("Error in planner agent", error=str(e), exc_info=True)
-            return {
-                "error": str(e),
-                "status": "failed"
-            }
-    
+            plan = self.build_plan(input_data.get("workflow_type", "standard_advisor_session"), input_data)
+        except (ValueError, KeyError) as exc:
+            return {"status": "failed", "error": str(exc), "supported_workflows": list(SUPPORTED_WORKFLOWS)}
+        return {
+            "plan": plan,
+            "status": "planned",
+            "steps_completed": [],
+            "results": {},
+            "errors": [],
+            "note": "Plan only: steps are executed by the orchestration service, not by the planner.",
+        }
+
     async def run_stream(self, input_data: Dict[str, Any]) -> AsyncIterator[Dict[str, Any]]:
-        """
-        Stream execution progress.
-        
-        Yields progress updates as each step completes.
-        """
         try:
-            workflow_type = input_data.get("workflow_type", "standard_advisor_session")
-            session_id = input_data.get("session_id")
-            
-            if not session_id:
-                yield {
-                    "type": "error",
-                    "error": "session_id is required",
-                    "status": "failed"
-                }
-                return
-            
-            # Generate execution plan
-            plan = self._generate_plan(workflow_type, input_data)
-            
-            yield {
-                "type": "plan_generated",
-                "plan": plan,
-                "timestamp": datetime.utcnow().isoformat()
-            }
-            
-            # Execute plan steps with streaming updates
-            async for update in self._execute_plan_stream(plan, input_data):
-                yield update
-        
-        except Exception as e:
-            logger.error("Error in planner agent streaming", error=str(e), exc_info=True)
-            yield {
-                "type": "error",
-                "error": str(e),
-                "status": "failed"
-            }
-    
-    def _generate_plan(
-        self,
-        workflow_type: str,
-        input_data: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """Generate execution plan based on workflow type."""
-        
-        # Common configuration
-        session_id = input_data.get("session_id")
-        auto_recommendations = input_data.get("auto_recommendations", False)
-        auto_summary = input_data.get("auto_summary", True)
-        enable_pii = input_data.get("enable_pii_detection", True)
-        
-        # Define workflow templates
-        workflows = {
+            plan = self.build_plan(input_data.get("workflow_type", "standard_advisor_session"), input_data)
+        except (ValueError, KeyError) as exc:
+            yield {"type": "error", "status": "failed", "error": str(exc), "timestamp": utc_now_iso()}
+            return
+        yield {"type": "plan_generated", "plan": plan, "timestamp": utc_now_iso()}
+        yield {"type": "plan_only", "executed": False, "timestamp": utc_now_iso()}
+
+    def build_plan(self, workflow_type: str, input_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Build and validate the plan for ``workflow_type`` (``ValueError`` for an unknown type or missing session id)."""
+        data = input_data or {}
+        session_id = data.get("session_id")
+        if not session_id:
+            raise ValueError("session_id is required")
+        if workflow_type not in SUPPORTED_WORKFLOWS:
+            raise ValueError(f"unsupported workflow_type (expected one of {', '.join(SUPPORTED_WORKFLOWS)})")
+        auto_summary = bool(data.get("auto_summary", True))
+        enable_entities = bool(data.get("enable_pii_detection", True))
+
+        def sentiment(description: str, trigger: str = "redacted_segment_ready") -> Dict[str, Any]:
+            return _step(
+                "sentiment", "investment_sentiment", description, mode="triggered", trigger=trigger, required=True,
+                dependencies=[PII_REDACTION],
+            )
+
+        def entity(description: str, required: bool, trigger: str = "redacted_segment_ready") -> Dict[str, Any]:
+            return _step(
+                "entity_pii", "entity_pii", description, mode="triggered", trigger=trigger, required=required,
+                dependencies=[PII_REDACTION],
+            )
+
+        recommendations = _step(
+            "recommendations",
+            "investment_recommendation",
+            "Draft recommendations bound to the advisor-confirmed structured profile (abstains when facts are missing)",
+            mode="on_demand",
+            trigger="manual",
+            required=False,
+            dependencies=[PII_REDACTION],
+            requires=["confirmed_client_profile"],
+            release="draft_pending_approval",
+        )
+
+        templates: Dict[str, Dict[str, Any]] = {
             "standard_advisor_session": {
                 "name": "Standard Advisor Session",
                 "description": "Full workflow for advisor-client meetings",
                 "steps": [
-                    {
-                        "id": "transcription",
-                        "agent": "speech_transcription_agent",
-                        "description": "Real-time speech transcription",
-                        "mode": "continuous",
-                        "required": True,
-                        "dependencies": []
-                    },
-                    {
-                        "id": "sentiment",
-                        "agent": "sentiment_analysis_agent",
-                        "description": "Analyze conversation sentiment",
-                        "mode": "triggered",
-                        "trigger": "transcription_update",
-                        "required": True,
-                        "dependencies": ["transcription"]
-                    },
-                    {
-                        "id": "entity_pii",
-                        "agent": "entity_pii_agent",
-                        "description": "Extract entities and detect PII",
-                        "mode": "triggered",
-                        "trigger": "transcription_update",
-                        "required": enable_pii,
-                        "dependencies": ["transcription"]
-                    },
-                    {
-                        "id": "recommendations",
-                        "agent": "recommendation_engine_agent",
-                        "description": "Generate investment recommendations",
-                        "mode": "on_demand" if not auto_recommendations else "triggered",
-                        "trigger": "sentiment_ready" if auto_recommendations else "manual",
-                        "required": False,
-                        "dependencies": ["transcription", "sentiment"]
-                    },
-                    {
-                        "id": "summary",
-                        "agent": "summarization_agent",
-                        "description": "Generate session summary",
-                        "mode": "on_demand" if not auto_summary else "end_of_session",
-                        "trigger": "session_end" if auto_summary else "manual",
-                        "required": auto_summary,
-                        "dependencies": ["transcription", "sentiment", "entity_pii"]
-                    }
-                ]
+                    _transcription_step(),
+                    _redaction_step(),
+                    sentiment("Analyze conversation sentiment (advisor coaching context only)"),
+                    entity("Extract entities and PII indicators from redacted text", enable_entities),
+                    recommendations,
+                    _step(
+                        "summary", "investment_summarization", "Generate session summary",
+                        mode="end_of_session" if auto_summary else "on_demand",
+                        trigger="session_end" if auto_summary else "manual",
+                        required=auto_summary,
+                        dependencies=[PII_REDACTION, "sentiment", "entity_pii"],
+                    ),
+                ],
             },
-            
             "compliance_review": {
                 "name": "Compliance Review",
                 "description": "Focus on compliance and PII detection",
                 "steps": [
-                    {
-                        "id": "transcription",
-                        "agent": "speech_transcription_agent",
-                        "description": "Transcribe conversation",
-                        "mode": "continuous",
-                        "required": True,
-                        "dependencies": []
-                    },
-                    {
-                        "id": "entity_pii",
-                        "agent": "entity_pii_agent",
-                        "description": "Extract entities and detect PII",
-                        "mode": "triggered",
-                        "trigger": "transcription_complete",
-                        "required": True,
-                        "dependencies": ["transcription"]
-                    },
-                    {
-                        "id": "sentiment",
-                        "agent": "sentiment_analysis_agent",
-                        "description": "Analyze compliance risk",
-                        "mode": "triggered",
-                        "trigger": "transcription_complete",
-                        "required": True,
-                        "dependencies": ["transcription"]
-                    },
-                    {
-                        "id": "summary",
-                        "agent": "summarization_agent",
-                        "description": "Compliance-focused summary",
-                        "mode": "end_of_session",
-                        "trigger": "session_end",
-                        "required": True,
-                        "dependencies": ["transcription", "sentiment", "entity_pii"],
-                        "config": {"persona": "compliance"}
-                    }
-                ]
+                    _transcription_step("Transcribe conversation"),
+                    _redaction_step(),
+                    entity("Extract entities and PII indicators from redacted text", True, "transcription_complete"),
+                    sentiment("Analyze compliance risk", "transcription_complete"),
+                    _step(
+                        "summary", "investment_summarization", "Compliance-focused summary",
+                        mode="end_of_session", trigger="session_end", required=True,
+                        dependencies=[PII_REDACTION, "sentiment", "entity_pii"],
+                        config={"persona": "compliance"},
+                    ),
+                ],
             },
-            
             "quick_analysis": {
                 "name": "Quick Analysis",
-                "description": "Fast sentiment and entity extraction",
+                "description": "Fast sentiment analysis",
                 "steps": [
-                    {
-                        "id": "transcription",
-                        "agent": "speech_transcription_agent",
-                        "description": "Transcribe conversation",
-                        "mode": "continuous",
-                        "required": True,
-                        "dependencies": []
-                    },
-                    {
-                        "id": "sentiment",
-                        "agent": "sentiment_analysis_agent",
-                        "description": "Quick sentiment analysis",
-                        "mode": "triggered",
-                        "trigger": "transcription_complete",
-                        "required": True,
-                        "dependencies": ["transcription"]
-                    }
-                ]
+                    _transcription_step("Transcribe conversation"),
+                    _redaction_step(),
+                    sentiment("Quick sentiment analysis", "transcription_complete"),
+                ],
             },
-            
             "full_analysis": {
                 "name": "Full Analysis",
                 "description": "Complete analysis with all agents",
                 "steps": [
-                    {
-                        "id": "transcription",
-                        "agent": "speech_transcription_agent",
-                        "description": "Real-time speech transcription",
-                        "mode": "continuous",
-                        "required": True,
-                        "dependencies": []
-                    },
-                    {
-                        "id": "sentiment",
-                        "agent": "sentiment_analysis_agent",
-                        "description": "Comprehensive sentiment analysis",
-                        "mode": "triggered",
-                        "trigger": "transcription_update",
-                        "required": True,
-                        "dependencies": ["transcription"]
-                    },
-                    {
-                        "id": "entity_pii",
-                        "agent": "entity_pii_agent",
-                        "description": "Extract all entities and PII",
-                        "mode": "triggered",
-                        "trigger": "transcription_update",
-                        "required": True,
-                        "dependencies": ["transcription"]
-                    },
-                    {
-                        "id": "recommendations",
-                        "agent": "recommendation_engine_agent",
-                        "description": "Generate recommendations",
-                        "mode": "triggered",
-                        "trigger": "sentiment_ready",
-                        "required": True,
-                        "dependencies": ["transcription", "sentiment"]
-                    },
-                    {
-                        "id": "summary",
-                        "agent": "summarization_agent",
-                        "description": "Multi-persona summary",
-                        "mode": "end_of_session",
-                        "trigger": "session_end",
-                        "required": True,
-                        "dependencies": ["transcription", "sentiment", "entity_pii", "recommendations"],
-                        "config": {"personas": ["advisor", "compliance", "client"]}
-                    }
-                ]
-            }
+                    _transcription_step(),
+                    _redaction_step(),
+                    sentiment("Comprehensive sentiment analysis (advisor coaching context only)"),
+                    entity("Extract all entities and PII indicators from redacted text", True),
+                    recommendations,
+                    _step(
+                        "summary", "investment_summarization", "Multi-persona summary",
+                        mode="end_of_session", trigger="session_end", required=True,
+                        dependencies=[PII_REDACTION, "sentiment", "entity_pii"],
+                        config={"personas": ["advisor", "compliance", "client"]},
+                    ),
+                ],
+            },
         }
-        
-        # Get workflow template
-        workflow = workflows.get(workflow_type, workflows["standard_advisor_session"])
-        
-        return {
+        template = templates[workflow_type]
+        plan = {
             "workflow_type": workflow_type,
-            "name": workflow["name"],
-            "description": workflow["description"],
+            "name": template["name"],
+            "description": template["description"],
             "session_id": session_id,
-            "steps": workflow["steps"],
-            "created_at": datetime.utcnow().isoformat()
+            "steps": template["steps"],
+            "data_order": [TRANSCRIPTION, PII_REDACTION, "llm_agents"],
+            "created_at": utc_now_iso(),
         }
-    
-    async def _execute_plan(
-        self,
-        plan: Dict[str, Any],
-        input_data: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """Execute the plan synchronously (returns when complete)."""
-        start_time = datetime.utcnow()
-        completed_steps = []
-        step_results = {}
-        errors = []
-        
-        for step in plan["steps"]:
-            if not step["required"]:
-                continue
-            
-            try:
-                logger.info(
-                    "Executing step",
-                    step_id=step["id"],
-                    agent=step["agent"]
-                )
-                
-                # Simulate step execution (in real implementation, call actual agents)
-                # This would integrate with actual agent instances
-                result = {
-                    "step_id": step["id"],
-                    "agent": step["agent"],
-                    "status": "completed",
-                    "timestamp": datetime.utcnow().isoformat()
-                }
-                
-                completed_steps.append(step["id"])
-                step_results[step["id"]] = result
-                
-            except Exception as e:
-                logger.error(
-                    "Step execution failed",
-                    step_id=step["id"],
-                    error=str(e)
-                )
-                errors.append({
-                    "step_id": step["id"],
-                    "error": str(e)
-                })
-        
-        end_time = datetime.utcnow()
-        execution_time = (end_time - start_time).total_seconds()
-        
-        status = "completed" if len(errors) == 0 else "completed_with_errors"
-        
-        return {
-            "status": status,
-            "completed_steps": completed_steps,
-            "step_results": step_results,
-            "errors": errors,
-            "execution_time": execution_time
-        }
-    
-    async def _execute_plan_stream(
-        self,
-        plan: Dict[str, Any],
-        input_data: Dict[str, Any]
-    ) -> AsyncIterator[Dict[str, Any]]:
-        """Execute the plan with streaming updates."""
-        start_time = datetime.utcnow()
-        completed_steps = []
-        
-        for step in plan["steps"]:
-            if not step["required"]:
-                continue
-            
-            try:
-                yield {
-                    "type": "step_started",
-                    "step_id": step["id"],
-                    "agent": step["agent"],
-                    "description": step["description"],
-                    "timestamp": datetime.utcnow().isoformat()
-                }
-                
-                # Simulate step execution
-                await asyncio.sleep(0.1)  # Simulate processing
-                
-                result = {
-                    "step_id": step["id"],
-                    "agent": step["agent"],
-                    "status": "completed",
-                    "timestamp": datetime.utcnow().isoformat()
-                }
-                
-                completed_steps.append(step["id"])
-                
-                yield {
-                    "type": "step_completed",
-                    "step_id": step["id"],
-                    "result": result,
-                    "timestamp": datetime.utcnow().isoformat()
-                }
-                
-            except Exception as e:
-                logger.error(
-                    "Step execution failed",
-                    step_id=step["id"],
-                    error=str(e)
-                )
-                
-                yield {
-                    "type": "step_failed",
-                    "step_id": step["id"],
-                    "error": str(e),
-                    "timestamp": datetime.utcnow().isoformat()
-                }
-        
-        end_time = datetime.utcnow()
-        execution_time = (end_time - start_time).total_seconds()
-        
-        yield {
-            "type": "execution_completed",
-            "completed_steps": completed_steps,
-            "execution_time": execution_time,
-            "timestamp": datetime.utcnow().isoformat()
-        }
+        validate_plan(plan)
+        return plan
+
+    #: Back-compat alias for the former private name.
+    _generate_plan = build_plan
+
+
+__all__ = ["LLM_STEPS", "PII_REDACTION", "PlanValidationError", "PlannerAgent", "SUPPORTED_WORKFLOWS", "TRANSCRIPTION", "validate_plan"]

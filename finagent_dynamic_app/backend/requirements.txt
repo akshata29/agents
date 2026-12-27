@@ -1,3 +1,9 @@
+# FinAgent backend - GA Microsoft Agent Framework on the shared accelerator_common foundation (P02-T02).
+# Local Windows install from this directory: pip install -r requirements.txt -c constraints-local-maf128.txt
+# accelerator_common pins agent-framework-core/-foundry/-orchestrations/-openai, azure-ai-projects, openai,
+# azure-identity and azure-cosmos centrally. The bare `agent-framework` meta package is NOT used.
+../../accelerator_common
+
 # FastAPI & Server
 fastapi
 uvicorn[standard]
@@ -11,36 +17,37 @@ httpx[http2]>=0.27.0
 # Logging & Telemetry
 structlog
 
+# MCP client support: GA agent_framework.MCPStreamableHTTPTool.connect() imports tenacity (subscription
+# recovery), but agent-framework-core declares it only under its [all] extra, which this manifest does not
+# use. The range is copied from agent-framework-core[all] metadata (P02-T02 finding; used by app/maf/mcp_adapter.py).
+tenacity>=9.1.4,<10
+
 # OpenTelemetry - Core packages managed by agent-framework, but instrumentation must be explicit
 opentelemetry-instrumentation-fastapi
 opentelemetry-instrumentation-httpx
-
-# Microsoft 365 Agents SDK host
-microsoft-agents-hosting-aiohttp
+# Shared observability exports to Azure Monitor; declare the exporter explicitly.
+azure-monitor-opentelemetry-exporter
 
 # Azure dependencies
 azure-identity
 azure-storage-blob
 azure-cosmos
 azure-messaging-webpubsubservice
+# Native Foundry IQ knowledge-base retrieval; disabled unless explicitly configured.
+azure-search-documents>=12.1.0,<13
 # azure-ai-agents is deprecated - functionality moved to azure-ai-projects
-azure-ai-projects>=2.0.0b1
-
-# AI/ML
-openai>=1.99.0
-azure-ai-evaluation[redteam]
 
 # Data & Analytics
 yfinance==0.2.48
 pandas==2.2.3
 numpy>=2.2.6
 ta==0.11.0
-requests==2.32.3
+requests==2.34.2
 tabulate==0.9.0
 
 # PDF Generation
 reportlab==4.2.5
-pypdf==5.0.1
+pypdf>=5.1.0
 
 # Development
 pytest==8.3.3
@@ -48,13 +55,3 @@ pytest-asyncio==0.24.0
 pytest-cov==6.0.0
 black==24.10.0
 ruff==0.7.3
-
-# Microsoft Agent Framework
-# This will automatically install compatible versions of:
-# - opentelemetry packages (API, SDK, instrumentation, exporters)
-# - azure-monitor-opentelemetry packages  
-# - websockets (via mcp[ws])
-# - and other dependencies
-# IMPORTANT: Install agent-framework FIRST before other packages to avoid version conflicts
-# Updated to support new Azure AI Projects 2.0.0b1+ API (agents functionality consolidated)
-agent-framework>=1.0.0b251120

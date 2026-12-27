@@ -9,12 +9,13 @@ from typing import Any, Dict, List, Optional
 import structlog
 
 # Microsoft Agent Framework imports
-from agent_framework import BaseAgent, ChatMessage, Role, TextContent, AgentRunResponse, AgentThread
+from agent_framework import AgentResponse, AgentResponseUpdate, AgentSession, Content, Message
+from .base import AgentExecutionError, SpecialistAgent
 
 logger = structlog.get_logger(__name__)
 
 
-class SummarizerAgent(BaseAgent):
+class SummarizerAgent(SpecialistAgent):
     """
     Agent specialized in summarizing information based on context and instructions.
     Does NOT add extra structure or analysis - just summarizes what's provided.
@@ -38,7 +39,7 @@ Be concise, focused, and directly address the summarization task."""
         name: str = "SummarizerAgent",
         description: str = "Summarization and synthesis specialist",
         chat_client: Any = None,
-        model: str = "gpt-4o"
+        model: Optional[str] = None
     ):
         """Initialize Summarizer Agent."""
         logger.info(
@@ -71,13 +72,14 @@ Be concise, focused, and directly address the summarization task."""
             "aggregate_data"
         ]
     
-    async def run(
+    async def _run_impl(
         self,
-        messages: str | ChatMessage | list[str] | list[ChatMessage] | None = None,
+        messages: str | Message | list[str] | list[Message] | None = None,
         *,
-        thread: AgentThread | None = None,
+        stream: bool = False,
+        session: AgentSession | None = None,
         **kwargs: Any
-    ) -> AgentRunResponse:
+    ) -> AgentResponse:
         """
         Execute summarization task (MAF required method).
         
@@ -87,17 +89,17 @@ Be concise, focused, and directly address the summarization task."""
             **kwargs: Additional context (task, session_context, dependency_artifacts, etc.)
             
         Returns:
-            AgentRunResponse containing the summary
+            AgentResponse containing the summary
         """
         # Normalize input messages to a list
         normalized_messages = self._normalize_messages(messages)
         
         if not normalized_messages:
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text="Hello! I'm a summarization agent. Please provide context to summarize.")]
+            response_message = Message(
+                role="assistant",
+                contents=[Content.from_text(text="Hello! I'm a summarization agent. Please provide context to summarize.")]
             )
-            return AgentRunResponse(messages=[response_message])
+            return AgentResponse(messages=[response_message])
         
         # Get context from kwargs
         context = kwargs.get("context", {})
@@ -109,7 +111,7 @@ Be concise, focused, and directly address the summarization task."""
         
         logger.info(
             "SummarizerAgent starting",
-            task=task[:200],
+            task_length=len(task),
             has_session_context=bool(context.get("session_context")),
             has_dependency_artifacts=bool(context.get("dependency_artifacts")),
             context_keys=list(context.keys())
@@ -119,30 +121,8 @@ Be concise, focused, and directly address the summarization task."""
             # Build the summary prompt with context
             summary_prompt = self._build_summary_prompt(task, context)
             
-            # Create messages for the LLM
-            chat_messages = [
-                ChatMessage(role=Role.SYSTEM, contents=[TextContent(text=self.system_prompt)]),
-                ChatMessage(role=Role.USER, contents=[TextContent(text=summary_prompt)])
-            ]
-            
-            # Call the chat client
-            if not self.chat_client:
-                error_msg = "No chat client configured for SummarizerAgent"
-                logger.error(error_msg)
-                return AgentRunResponse(messages=[
-                    ChatMessage(role=Role.ASSISTANT, contents=[TextContent(text=f"Error: {error_msg}")])
-                ])
-            
             logger.info("Calling chat client for summary generation")
-            response = await self.chat_client.get_response(
-                messages=chat_messages,
-                max_tokens=2000,
-                store=True,
-                conversation_id=session_id,
-                metadata={"maf_agent": self.name},
-            )
-            
-            summary_text = response.text if hasattr(response, 'text') else str(response)
+            summary_text = await self._execute_llm(summary_prompt, session_id=session_id)
             
             logger.info(
                 "Summary generated successfully",
@@ -150,49 +130,19 @@ Be concise, focused, and directly address the summarization task."""
             )
             
             # Return the response
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text=summary_text)]
+            response_message = Message(
+                role="assistant",
+                contents=[Content.from_text(text=summary_text)]
             )
             
-            return AgentRunResponse(messages=[response_message])
+            return AgentResponse(messages=[response_message])
             
         except Exception as e:
-            error_msg = f"Error generating summary: {str(e)}"
-            logger.error("SummarizerAgent error", error=str(e), exc_info=True)
-            
-            response_message = ChatMessage(
-                role=Role.ASSISTANT,
-                contents=[TextContent(text=error_msg)]
-            )
-            return AgentRunResponse(messages=[response_message])
+            logger.error("SummarizerAgent error", error_type=type(e).__name__)
+            if isinstance(e, AgentExecutionError):
+                raise
+            raise AgentExecutionError(f"Summary generation failed: {e}") from e
     
-    def _normalize_messages(
-        self, messages: str | ChatMessage | list[str] | list[ChatMessage] | None
-    ) -> list[ChatMessage]:
-        """Normalize various message formats to a list of ChatMessage objects."""
-        if messages is None:
-            return []
-        
-        # If already a list
-        if isinstance(messages, list):
-            result = []
-            for msg in messages:
-                if isinstance(msg, ChatMessage):
-                    result.append(msg)
-                elif isinstance(msg, str):
-                    result.append(ChatMessage(role=Role.USER, contents=[TextContent(text=msg)]))
-            return result
-        
-        # Single ChatMessage
-        if isinstance(messages, ChatMessage):
-            return [messages]
-        
-        # Single string
-        if isinstance(messages, str):
-            return [ChatMessage(role=Role.USER, contents=[TextContent(text=messages)])]
-        
-        return []
     
     def _build_summary_prompt(self, task: str, context: Dict[str, Any]) -> str:
         """
@@ -321,7 +271,7 @@ Be concise, focused, and directly address the summarization task."""
         context = context or {}
         logger.info(
             "SummarizerAgent.process() called",
-            task=task[:100] if task else "None",
+            task_length=len(task) if task else 0,
             context_keys=list(context.keys()),
             has_session_context=bool(context.get("session_context")),
             has_dependency_artifacts=bool(context.get("dependency_artifacts")),
@@ -330,7 +280,7 @@ Be concise, focused, and directly address the summarization task."""
         )
         
         # Pass context via kwargs so run() can access it
-        response = await self.run(messages=task, thread=None, context=context, session_id=session_id)
+        response = await self.run(messages=task, context=context, session_id=session_id)
         result = response.messages[-1].text if response.messages else ""
         logger.info(
             "SummarizerAgent.process() completed",

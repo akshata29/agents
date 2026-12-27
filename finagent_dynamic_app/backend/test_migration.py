@@ -1,523 +1,280 @@
-"""
-Migration Validation Test Suite for Agent Framework 1.0.0b251120
+"""Manual live probe for the GA FinAgent stack (``python test_migration.py [--with-data]``).
 
-Tests all agents to ensure compatibility with the new framework version.
+This is NOT a pytest module: nothing here is collected (the probes are ``probe_*`` coroutines) and
+every probe that reaches a model makes a REAL call through the configured keyless route
+(``APIM_GATEWAY_URL`` + ``APIM_AUDIENCE_SCOPE``, or ``AZURE_AI_PROJECT_ENDPOINT``) using the caller's
+Microsoft Entra identity (``az login`` locally, managed identity when deployed). No API key is read.
+
+Honest statuses only:
+
+* ``PASS``    the call returned a non-empty model answer through the production code path.
+* ``FAIL``    configuration, auth, transport or an explicit ``AgentExecutionError`` (never swallowed).
+* ``SKIPPED`` the probe needs a credential or service that is not configured; nothing is simulated.
+
+Limits: a PASS here proves routing and basic behaviour for ONE run with the operator's identity. It is
+not workload managed-identity evidence, not an evaluation, and not Council/SME acceptance. The lexical
+"rating terms" observation on forecaster/report output is informational only, never an acceptance test.
+The synthetic inputs below are probe inputs, not research.
+
+Exit code: 0 when nothing failed and at least one probe passed, otherwise 1.
 """
 
-import os
+from __future__ import annotations
+
+import argparse
 import asyncio
+import re
 import sys
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-if sys.platform.startswith("win") and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
-    # Ensure aiodns-based credentials work on Windows where Proactor loop is default.
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-
-# Add app to path
-backend_dir = Path(__file__).parent
-if str(backend_dir) not in sys.path:
-    sys.path.insert(0, str(backend_dir))
+BACKEND_DIR = Path(__file__).resolve().parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
 import structlog
 from dotenv import load_dotenv
 
-# Load environment variables
 load_dotenv()
 
-from app.infra.settings import Settings
-from app.maf.agent_factory import MAFAgentFactory
-from app.maf.planning import MAFDynamicPlanner
+logger = structlog.get_logger("finagent.live_probe")
 
-# Import all custom agents
-from app.agents.company_agent import CompanyAgent
-from app.agents.summarizer_agent import SummarizerAgent
-from app.agents.forecaster_agent import ForecasterAgent
-from app.agents.technicals_agent import TechnicalsAgent
-from app.agents.fundamentals_agent import FundamentalsAgent
-from app.agents.sec_agent import SECAgent
-from app.agents.earnings_agent import EarningsAgent
-from app.agents.report_agent import ReportAgent
-
-logger = structlog.get_logger(__name__)
+PASS, FAIL, SKIPPED = "PASS", "FAIL", "SKIPPED"
+_RATING_TERMS = re.compile(r"\b(strong buy|buy|hold|sell|overweight|underweight|price target)\b", re.IGNORECASE)
 
 
-class MigrationValidator:
-    """Validates agent framework migration."""
-    
-    def __init__(self):
+@dataclass
+class ProbeResult:
+    status: str
+    detail: str = ""
+    observations: List[str] = field(default_factory=list)
+    elapsed_s: float = 0.0
+
+
+def _short_error(exc: BaseException) -> str:
+    """Error class plus a bounded message (never a token: credentials are not part of the text)."""
+    return f"{type(exc).__name__}: {str(exc)[:160]}"
+
+
+class LiveProbe:
+    """Runs the probes against one ``MAFAgentFactory`` and keeps their results."""
+
+    def __init__(self, *, with_data: bool) -> None:
+        from app.infra.settings import Settings
+
         self.settings = Settings()
-        self.results: Dict[str, Dict[str, Any]] = {}
-        self.factory: MAFAgentFactory | None = None
-        
-    async def initialize(self):
-        """Initialize agent factory."""
-        logger.info("Initializing MAFAgentFactory...")
+        self.with_data = with_data
+        self.factory: Any = None
+        self.results: Dict[str, ProbeResult] = {}
+
+    async def _run(self, name: str, probe: Callable[[], Awaitable[ProbeResult]]) -> None:
+        started = time.perf_counter()
         try:
-            # Set event loop policy before creating factory (Windows compatibility)
-            import sys
-            if sys.platform == 'win32':
-                loop = asyncio.get_event_loop()
-                if not isinstance(loop, asyncio.ProactorEventLoop):
-                    logger.info("Setting ProactorEventLoop for Windows Azure credentials")
-            
-            self.factory = MAFAgentFactory(self.settings)
-            await self.factory.prepare()
-            logger.info("✅ MAFAgentFactory initialized successfully")
-            self.results["factory_init"] = {"status": "✅ PASS", "error": None}
-            return True
-        except Exception as e:
-            logger.error("❌ Factory initialization failed", error=str(e))
-            self.results["factory_init"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_imports(self):
-        """Test that all framework imports work."""
-        logger.info("\n=== Testing Framework Imports ===")
-        try:
-            from agent_framework import (
-                BaseAgent,
-                ChatAgent,
-                ChatMessage,
-                Role,
-                TextContent,
-                AgentRunResponse,
-                AgentRunResponseUpdate,
-                AgentThread
+            result = await probe()
+        except Exception as exc:  # noqa: BLE001 - a probe failure is a reportable outcome
+            result = ProbeResult(FAIL, _short_error(exc))
+        result.elapsed_s = round(time.perf_counter() - started, 2)
+        self.results[name] = result
+        logger.info("probe finished", probe=name, status=result.status, seconds=result.elapsed_s)
+
+    # -- probes ------------------------------------------------------------------------------
+    async def probe_imports(self) -> ProbeResult:
+        from agent_framework import Agent, AgentResponse, MCPStreamableHTTPTool, Message  # noqa: F401
+
+        from app.maf import MAF_MCP_AVAILABLE, MAFAgentFactory  # noqa: F401
+
+        return ProbeResult(PASS if MAF_MCP_AVAILABLE else FAIL, "GA Agent/Message/AgentResponse + MCP tool import")
+
+    async def probe_factory(self) -> ProbeResult:
+        from app.maf.agent_factory import MAFAgentFactory
+
+        self.factory = MAFAgentFactory(self.settings)
+        await self.factory.prepare()
+        route = "APIM gateway" if self.factory.via_apim else "Foundry project endpoint"
+        models = {t: self.factory.get_agent_model(t) for t in ("planner", "summarizer", "forecaster", "report")}
+        return ProbeResult(PASS, f"route={route}; configured aliases={models}")
+
+    async def probe_planner(self) -> ProbeResult:
+        from app.maf.planning import MAFDynamicPlanner
+
+        planner = MAFDynamicPlanner(self.factory.create_chat_agent("planner"))
+        plan = await planner.generate_plan(
+            objective="Analyze MSFT with focus on fundamentals and recent earnings",
+            ticker="MSFT",
+            summary_type="executive",
+            persona="investment",
+        )
+        steps = ", ".join(f"{s.order}:{s.agent}" for s in plan)
+        return ProbeResult(PASS if plan else FAIL, f"{len(plan)} plan steps ({steps})")
+
+    async def _specialist(
+        self,
+        agent_type: str,
+        factory_kwargs: Dict[str, Any],
+        task: str,
+        context: Dict[str, Any],
+        *,
+        needs: Optional[Tuple[str, Optional[str]]] = None,
+        rating_observation: bool = False,
+    ) -> ProbeResult:
+        from app.agents import (
+            CompanyAgent,
+            EarningsAgent,
+            ForecasterAgent,
+            FundamentalsAgent,
+            ReportAgent,
+            SECAgent,
+            SummarizerAgent,
+            TechnicalsAgent,
+        )
+
+        if needs is not None and not needs[1]:
+            return ProbeResult(SKIPPED, f"{needs[0]} is not configured")
+        classes = {
+            "summarizer": SummarizerAgent,
+            "forecaster": ForecasterAgent,
+            "report": ReportAgent,
+            "technicals": TechnicalsAgent,
+            "fundamentals": FundamentalsAgent,
+            "company": CompanyAgent,
+            "sec": SECAgent,
+            "earnings": EarningsAgent,
+        }
+        agent = classes[agent_type](
+            chat_client=self.factory.get_agent_client(agent_type),
+            model=self.factory.get_agent_model(agent_type),
+            **factory_kwargs,
+        )
+        answer = await agent.process(task, context=context)
+        if not (answer or "").strip():
+            return ProbeResult(FAIL, "empty answer")
+        result = ProbeResult(PASS, f"{len(answer)} chars")
+        if rating_observation:
+            found = sorted({m.group(0).lower() for m in _RATING_TERMS.finditer(answer)})
+            result.observations.append(
+                f"rating terms present (informational, NOT an evaluation): {found or 'none'}"
             )
-            from agent_framework.azure import AzureAIAgentClient
-            from agent_framework.observability import get_tracer, setup_observability
-            
-            logger.info("✅ All imports successful")
-            self.results["imports"] = {"status": "✅ PASS", "error": None}
-            return True
-        except Exception as e:
-            logger.error("❌ Import failed", error=str(e))
-            self.results["imports"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_planner_agent(self):
-        """Test Planner Agent (ChatAgent via factory)."""
-        logger.info("\n=== Testing Planner Agent ===")
-        try:
-            # Create planner agent
-            planner_agent = self.factory.create_chat_agent("planner")
-            planner = MAFDynamicPlanner(planner_agent)
-            
-            # Test plan generation
-            objective = "Analyze MSFT with focus on fundamentals and recent earnings"
-            logger.info("Generating test plan...", objective=objective)
-            
-            plan = await planner.generate_plan(
-                objective=objective,
-                ticker="MSFT",
-                summary_type="executive",
-                persona="investment"
+        return result
+
+    async def run_all(self) -> bool:
+        await self._run("imports", self.probe_imports)
+        await self._run("factory", self.probe_factory)
+        if self.results["factory"].status != PASS:
+            return self.summarize()
+
+        await self._run("planner", self.probe_planner)
+        await self._run(
+            "summarizer",
+            lambda: self._specialist(
+                "summarizer",
+                {},
+                "Summarize (synthetic probe input): Contoso reported Q4 revenue growth of 15% year over year.",
+                {"ticker": "CTSO"},
+            ),
+        )
+        await self._run(
+            "forecaster",
+            lambda: self._specialist(
+                "forecaster",
+                {},
+                "Describe scenario ranges given the synthetic probe input: steady revenue growth and stable margins.",
+                {"ticker": "CTSO", "analysis_data": {"news": "synthetic probe input", "recommendations": "n/a"}},
+                rating_observation=True,
+            ),
+        )
+        await self._run(
+            "report",
+            lambda: self._specialist(
+                "report",
+                {},
+                "Generate a short research brief from the synthetic probe artifacts.",
+                {
+                    "ticker": "CTSO",
+                    "artifacts": [
+                        {"type": "company_profile", "ticker": "CTSO", "content": "synthetic probe input"},
+                        {"type": "technical_analysis", "ticker": "CTSO", "content": "synthetic probe input"},
+                    ],
+                },
+                rating_observation=True,
+            ),
+        )
+
+        if self.with_data:
+            fmp = (self.settings.fmp_api_key or "").strip() or None
+            await self._run(
+                "technicals",
+                lambda: self._specialist("technicals", {}, "Analyze technical indicators for AAPL", {"ticker": "AAPL", "days": 90}),
             )
-            
-            logger.info(f"✅ Plan generated with {len(plan)} steps")
-            for step in plan:
-                logger.info(f"  Step {step.order}: {step.agent} - {step.tool}")
-            
-            self.results["planner"] = {
-                "status": "✅ PASS",
-                "steps": len(plan),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ Planner test failed", error=str(e))
-            self.results["planner"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_summarizer_agent(self):
-        """Test Summarizer Agent."""
-        logger.info("\n=== Testing Summarizer Agent ===")
-        try:
-            # Get chat client for the agent
-            chat_client = self.factory.get_agent_client("summarizer")
-            
-            # Create summarizer
-            summarizer = SummarizerAgent(
-                chat_client=chat_client,
-                model=self.settings.azure_ai_model_deployment_name
+            await self._run(
+                "fundamentals",
+                lambda: self._specialist(
+                    "fundamentals", {"fmp_api_key": fmp}, "Analyze fundamental financial ratios for GOOGL",
+                    {"ticker": "GOOGL", "years": 3}, needs=("FMP_API_KEY", fmp),
+                ),
             )
-            
-            # Test run
-            task = "Summarize: Apple announced strong Q4 earnings with revenue growth of 15%."
-            logger.info("Testing summarizer...", task=task[:50])
-            
-            result = await summarizer.run(
-                messages=task,
-                context={"ticker": "AAPL"}
+            await self._run(
+                "sec",
+                lambda: self._specialist(
+                    "sec", {"fmp_api_key": fmp}, "Analyze 10-K filing highlights for TSLA",
+                    {"ticker": "TSLA", "year": "latest", "report_type": "10-K"}, needs=("FMP_API_KEY", fmp),
+                ),
             )
-            
-            assert result.messages, "No messages in response"
-            assert result.messages[0].text, "No text in message"
-            
-            logger.info("✅ Summarizer agent test passed")
-            logger.info(f"  Response length: {len(result.messages[0].text)} chars")
-            
-            self.results["summarizer"] = {
-                "status": "✅ PASS",
-                "response_length": len(result.messages[0].text),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ Summarizer test failed", error=str(e))
-            self.results["summarizer"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_forecaster_agent(self):
-        """Test Forecaster Agent."""
-        logger.info("\n=== Testing Forecaster Agent ===")
-        try:
-            chat_client = self.factory.get_agent_client("forecaster")
-            
-            forecaster = ForecasterAgent(
-                chat_client=chat_client,
-                model=self.settings.azure_ai_model_deployment_name
+            await self._run(
+                "earnings",
+                lambda: self._specialist(
+                    "earnings", {"fmp_api_key": fmp}, "Summarize latest earnings call for META",
+                    {"ticker": "META", "year": "latest"}, needs=("FMP_API_KEY", fmp),
+                ),
             )
-            
-            task = "Predict stock movement based on positive Q4 earnings and analyst upgrades"
-            logger.info("Testing forecaster...", task=task[:50])
-            
-            context = {
-                "ticker": "MSFT",
-                "analysis_data": {
-                    "news": "Strong earnings, CEO optimistic",
-                    "recommendations": "3 analyst upgrades this week"
-                }
-            }
-            
-            result = await forecaster.run(messages=task, context=context)
-            
-            assert result.messages, "No messages in response"
-            assert result.messages[0].text, "No text in message"
-            
-            logger.info("✅ Forecaster agent test passed")
-            logger.info(f"  Response length: {len(result.messages[0].text)} chars")
-            
-            self.results["forecaster"] = {
-                "status": "✅ PASS",
-                "response_length": len(result.messages[0].text),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ Forecaster test failed", error=str(e))
-            self.results["forecaster"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_technicals_agent(self):
-        """Test Technical Analysis Agent."""
-        logger.info("\n=== Testing Technicals Agent ===")
-        try:
-            chat_client = self.factory.get_agent_client("technicals")
-            
-            technicals = TechnicalsAgent(
-                chat_client=chat_client,
-                model=self.settings.azure_ai_model_deployment_name
+            await self._run(
+                "company",
+                lambda: self._specialist(
+                    "company",
+                    {"fmp_api_key": fmp, "mcp_server_url": self.settings.yahoo_finance_mcp_url},
+                    "Get company profile and stock info for NVDA",
+                    {"ticker": "NVDA"},
+                    needs=("FMP_API_KEY", fmp),
+                ),
             )
-            
-            task = "Analyze technical indicators for AAPL"
-            logger.info("Testing technicals agent...", task=task)
-            
-            result = await technicals.run(
-                messages=task,
-                context={"ticker": "AAPL", "days": 90}
-            )
-            
-            assert result.messages, "No messages in response"
-            assert result.messages[0].text, "No text in message"
-            
-            logger.info("✅ Technicals agent test passed")
-            logger.info(f"  Response length: {len(result.messages[0].text)} chars")
-            
-            self.results["technicals"] = {
-                "status": "✅ PASS",
-                "response_length": len(result.messages[0].text),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ Technicals test failed", error=str(e))
-            self.results["technicals"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_fundamentals_agent(self):
-        """Test Fundamentals Agent."""
-        logger.info("\n=== Testing Fundamentals Agent ===")
-        try:
-            chat_client = self.factory.get_agent_client("fundamentals")
-            
-            fundamentals = FundamentalsAgent(
-                chat_client=chat_client,
-                model=self.settings.azure_ai_model_deployment_name,
-                fmp_api_key=self.settings.fmp_api_key
-            )
-            
-            task = "Analyze fundamental financial ratios for GOOGL"
-            logger.info("Testing fundamentals agent...", task=task)
-            
-            result = await fundamentals.run(
-                messages=task,
-                context={"ticker": "GOOGL", "years": 3}
-            )
-            
-            assert result.messages, "No messages in response"
-            assert result.messages[0].text, "No text in message"
-            
-            logger.info("✅ Fundamentals agent test passed")
-            logger.info(f"  Response length: {len(result.messages[0].text)} chars")
-            
-            self.results["fundamentals"] = {
-                "status": "✅ PASS",
-                "response_length": len(result.messages[0].text),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ Fundamentals test failed", error=str(e))
-            self.results["fundamentals"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_company_agent(self):
-        """Test Company Agent."""
-        logger.info("\n=== Testing Company Agent ===")
-        try:
-            chat_client = self.factory.get_agent_client("company")
-            
-            company = CompanyAgent(
-                chat_client=chat_client,
-                model=self.settings.azure_ai_model_deployment_name,
-                fmp_api_key=self.settings.fmp_api_key,
-                mcp_server_url=self.settings.yahoo_finance_mcp_url
-            )
-            
-            task = "Get company profile and stock info for NVDA"
-            logger.info("Testing company agent...", task=task)
-            
-            result = await company.run(
-                messages=task,
-                context={"ticker": "NVDA"}
-            )
-            
-            assert result.messages, "No messages in response"
-            assert result.messages[0].text, "No text in message"
-            
-            logger.info("✅ Company agent test passed")
-            logger.info(f"  Response length: {len(result.messages[0].text)} chars")
-            
-            self.results["company"] = {
-                "status": "✅ PASS",
-                "response_length": len(result.messages[0].text),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ Company test failed", error=str(e))
-            self.results["company"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_sec_agent(self):
-        """Test SEC Agent."""
-        logger.info("\n=== Testing SEC Agent ===")
-        try:
-            chat_client = self.factory.get_agent_client("sec")
-            
-            sec = SECAgent(
-                chat_client=chat_client,
-                model=self.settings.azure_ai_model_deployment_name,
-                fmp_api_key=self.settings.fmp_api_key
-            )
-            
-            task = "Analyze 10-K filing highlights for TSLA"
-            logger.info("Testing SEC agent...", task=task)
-            
-            result = await sec.run(
-                messages=task,
-                context={"ticker": "TSLA", "year": "latest", "report_type": "10-K"}
-            )
-            
-            assert result.messages, "No messages in response"
-            assert result.messages[0].text, "No text in message"
-            
-            logger.info("✅ SEC agent test passed")
-            logger.info(f"  Response length: {len(result.messages[0].text)} chars")
-            
-            self.results["sec"] = {
-                "status": "✅ PASS",
-                "response_length": len(result.messages[0].text),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ SEC test failed", error=str(e))
-            self.results["sec"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_earnings_agent(self):
-        """Test Earnings Agent."""
-        logger.info("\n=== Testing Earnings Agent ===")
-        try:
-            chat_client = self.factory.get_agent_client("earnings")
-            
-            earnings = EarningsAgent(
-                chat_client=chat_client,
-                model=self.settings.azure_ai_model_deployment_name,
-                fmp_api_key=self.settings.fmp_api_key
-            )
-            
-            task = "Summarize latest earnings call for META"
-            logger.info("Testing earnings agent...", task=task)
-            
-            result = await earnings.run(
-                messages=task,
-                context={"ticker": "META", "year": "latest"}
-            )
-            
-            assert result.messages, "No messages in response"
-            assert result.messages[0].text, "No text in message"
-            
-            logger.info("✅ Earnings agent test passed")
-            logger.info(f"  Response length: {len(result.messages[0].text)} chars")
-            
-            self.results["earnings"] = {
-                "status": "✅ PASS",
-                "response_length": len(result.messages[0].text),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ Earnings test failed", error=str(e))
-            self.results["earnings"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    async def test_report_agent(self):
-        """Test Report Agent."""
-        logger.info("\n=== Testing Report Agent ===")
-        try:
-            chat_client = self.factory.get_agent_client("report")
-            
-            report = ReportAgent(
-                chat_client=chat_client,
-                model=self.settings.azure_ai_model_deployment_name
-            )
-            
-            task = "Generate equity research brief"
-            logger.info("Testing report agent...", task=task)
-            
-            # Mock artifacts
-            artifacts = [
-                {"type": "company_profile", "ticker": "AAPL", "content": "Strong tech company"},
-                {"type": "technical_analysis", "ticker": "AAPL", "content": "Bullish trend"},
-            ]
-            
-            result = await report.run(
-                messages=task,
-                context={"ticker": "AAPL", "artifacts": artifacts}
-            )
-            
-            assert result.messages, "No messages in response"
-            assert result.messages[0].text, "No text in message"
-            
-            logger.info("✅ Report agent test passed")
-            logger.info(f"  Response length: {len(result.messages[0].text)} chars")
-            
-            self.results["report"] = {
-                "status": "✅ PASS",
-                "response_length": len(result.messages[0].text),
-                "error": None
-            }
-            return True
-        except Exception as e:
-            logger.error("❌ Report test failed", error=str(e))
-            self.results["report"] = {"status": "❌ FAIL", "error": str(e)}
-            return False
-    
-    def print_summary(self):
-        """Print test results summary."""
-        logger.info("\n" + "="*70)
-        logger.info("MIGRATION VALIDATION SUMMARY")
-        logger.info("="*70)
-        
-        total_tests = len(self.results)
-        passed = sum(1 for r in self.results.values() if "✅" in r["status"])
-        failed = total_tests - passed
-        
-        for test_name, result in self.results.items():
-            logger.info(f"{test_name:20s}: {result['status']}")
-            if result['error']:
-                logger.info(f"  Error: {result['error'][:100]}")
-        
-        logger.info("="*70)
-        logger.info(f"TOTAL: {passed}/{total_tests} tests passed")
-        
-        if failed == 0:
-            logger.info("✅ ALL TESTS PASSED - Migration is successful!")
         else:
-            logger.info(f"⚠️ {failed} test(s) failed - Review errors above")
-        
-        logger.info("="*70)
-        
-        return failed == 0
+            logger.info("data-provider probes not run; pass --with-data to include them")
+
+        if self.factory is not None:
+            await self.factory.close()
+        return self.summarize()
+
+    def summarize(self) -> bool:
+        print("\n" + "=" * 72)
+        print("FINAGENT GA LIVE PROBE SUMMARY (single run, operator identity; not an evaluation)")
+        print("=" * 72)
+        for name, result in self.results.items():
+            print(f"{name:14s} {result.status:8s} {result.elapsed_s:6.2f}s  {result.detail}")
+            for note in result.observations:
+                print(f"{'':14s} note: {note}")
+        failed = [n for n, r in self.results.items() if r.status == FAIL]
+        passed = [n for n, r in self.results.items() if r.status == PASS]
+        skipped = [n for n, r in self.results.items() if r.status == SKIPPED]
+        print("=" * 72)
+        print(f"PASS={len(passed)} FAIL={len(failed)} SKIPPED={len(skipped)}")
+        return not failed and bool(passed)
 
 
-async def main():
-    """Run migration validation."""
-    # Set event loop policy for Windows
-    import sys
-    if sys.platform == 'win32':
-        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-    
+async def main(argv: Optional[List[str]] = None) -> bool:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--with-data", action="store_true", help="also run data-provider-backed specialists")
+    args = parser.parse_args(argv)
+
     structlog.configure(
         processors=[
             structlog.processors.TimeStamper(fmt="iso"),
             structlog.processors.add_log_level,
-            structlog.dev.ConsoleRenderer()
+            structlog.dev.ConsoleRenderer(),
         ]
     )
-    
-    logger.info("="*70)
-    logger.info("Agent Framework Migration Validation")
-    logger.info("Version: 1.0.0b251120")
-    logger.info("="*70)
-    
-    validator = MigrationValidator()
-    
-    # Phase 0: Initialization
-    logger.info("\n=== PHASE 0: Pre-Migration Validation ===")
-    if not await validator.test_imports():
-        logger.error("Import test failed. Aborting.")
-        return False
-    
-    if not await validator.initialize():
-        logger.error("Factory initialization failed. Aborting.")
-        return False
-    
-    # Phase 1: Planner
-    logger.info("\n=== PHASE 1: Planner Agent ===")
-    await validator.test_planner_agent()
-    
-    # Phase 2-9: Custom Agents
-    logger.info("\n=== PHASE 2-9: Custom Agents ===")
-    await validator.test_summarizer_agent()
-    await validator.test_forecaster_agent()
-    await validator.test_technicals_agent()
-    await validator.test_fundamentals_agent()
-    await validator.test_company_agent()
-    await validator.test_sec_agent()
-    await validator.test_earnings_agent()
-    await validator.test_report_agent()
-    
-    # Print summary
-    success = validator.print_summary()
-    
-    return success
+    return await LiveProbe(with_data=args.with_data).run_all()
 
 
 if __name__ == "__main__":
-    success = asyncio.run(main())
-    sys.exit(0 if success else 1)
+    sys.exit(0 if asyncio.run(main()) else 1)

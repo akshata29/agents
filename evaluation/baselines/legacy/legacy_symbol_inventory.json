@@ -1,0 +1,86 @@
+﻿{
+    "generated":  "2026-12-16T15:11:00.2514763-06:00",
+    "apps":  {
+                 "finagent_dynamic_app":  {
+                                              "agent-framework-azure-ai":  2,
+                                              "ChatMessage":  121,
+                                              "AzureAIClient":  31,
+                                              "AgentRunResponse":  75,
+                                              "AgentThread":  21,
+                                              "Role-enum":  18,
+                                              "TextContent":  48,
+                                              "chat_client-kwarg":  34,
+                                              "thread-kwarg":  13,
+                                              "ChatAgent":  15,
+                                              "agent_framework.azure":  5,
+                                              "setup_observability":  3,
+                                              "azure-ai-agents":  1,
+                                              "WorkflowOutputEvent":  2,
+                                              "builder-participants-fluent":  2
+                                          },
+                 "deep_research_app":  {
+                                           "ChatMessage":  33,
+                                           "AgentRunResponse":  18,
+                                           "WorkflowOutputEvent":  5,
+                                           "TextContent":  9,
+                                           "builder-participants-fluent":  2,
+                                           "ChatAgent":  1,
+                                           "AgentThread":  5,
+                                           "thread-kwarg":  4
+                                       },
+                 "advisor_productivity_app":  {
+                                                  "ChatMessage":  78,
+                                                  "AgentRunResponse":  47,
+                                                  "AgentThread":  16,
+                                                  "TextContent":  30,
+                                                  "Role-enum":  5,
+                                                  "thread-kwarg":  5
+                                              },
+                 "patterns":  {
+                                  "agent-framework-azure-ai":  3,
+                                  "ChatAgent":  16,
+                                  "agent_framework.azure":  2,
+                                  "AzureOpenAIChatClient":  2,
+                                  "chat_client-kwarg":  2,
+                                  "create_agent":  22,
+                                  "ChatMessage":  35,
+                                  "WorkflowOutputEvent":  15,
+                                  "builder-participants-fluent":  4,
+                                  "Magentic-fluent":  4,
+                                  "AgentRunContext":  6,
+                                  "AzureAIClient":  4,
+                                  "setup_observability":  2,
+                                  "azure-ai-agents":  1
+                              },
+                 "finagent_app":  {
+                                      "ChatMessage":  55,
+                                      "AgentRunResponse":  56,
+                                      "AgentThread":  15,
+                                      "Role-enum":  7,
+                                      "TextContent":  26,
+                                      "thread-kwarg":  10,
+                                      "ChatAgent":  7,
+                                      "agent_framework.azure":  1,
+                                      "AzureOpenAIChatClient":  5,
+                                      "chat_client-kwarg":  1,
+                                      "azure-ai-agents":  1,
+                                      "WorkflowOutputEvent":  2,
+                                      "builder-participants-fluent":  2
+                                  },
+                 "multimodal_insights_app":  {
+                                                 "ChatMessage":  86,
+                                                 "AgentRunResponse":  34,
+                                                 "AgentThread":  12,
+                                                 "Role-enum":  5,
+                                                 "TextContent":  28,
+                                                 "thread-kwarg":  4,
+                                                 "ChatAgent":  8,
+                                                 "agent_framework.azure":  1,
+                                                 "AzureOpenAIChatClient":  5,
+                                                 "chat_client-kwarg":  1,
+                                                 "WorkflowOutputEvent":  2,
+                                                 "builder-participants-fluent":  2
+                                             }
+             },
+    "files_with_hits":  59
+}

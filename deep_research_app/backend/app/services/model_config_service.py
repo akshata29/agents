@@ -2,11 +2,17 @@
 Model Configuration Service
 
 Manages model selection by research depth with intelligent fallback logic.
+
+The "deployments" it chooses from are the accelerator's *deployment aliases* (the role catalog served through the
+APIM AI gateway - see ``ResearchRuntime.aliases``), not a listing of an Azure OpenAI account: there is no
+management-plane call and no key in this module.
 """
 
 import logging
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
+
+from accelerator_common.foundry.models import is_reasoning_model
 
 logger = logging.getLogger(__name__)
 
@@ -28,28 +34,28 @@ class ModelConfig:
 # Different models optimized for different research depths
 MODEL_CONFIGS_BY_DEPTH = {
     "quick": {
-        "preferred_models": ["gpt-4o-mini", "gpt-35-turbo"],  # Faster, cheaper
-        "temperature": 0.3,  # More focused
+        "preferred_models": ["gpt-5.4-mini", "gpt-5.4"],  # Faster, cheaper
+        "temperature": 0.3,  # More focused (ignored for reasoning-class models)
         "max_tokens": 2000,
         "use_reasoning_model": False,
         "description": "Fast models for quick overviews"
     },
     "standard": {
-        "preferred_models": ["gpt-4o-mini", "gpt-4o"],
+        "preferred_models": ["gpt-5.4", "gpt-5.4-mini"],
         "temperature": 0.5,  # Balanced
         "max_tokens": 4000,
         "use_reasoning_model": False,
         "description": "Balanced models for standard analysis"
     },
     "comprehensive": {
-        "preferred_models": ["gpt-4o", "gpt-4-turbo"],  # More capable
+        "preferred_models": ["gpt-5.6-sol", "gpt-5.4"],  # More capable
         "temperature": 0.6,  # More creative
         "max_tokens": 6000,
         "use_reasoning_model": False,
         "description": "Advanced models for deep analysis"
     },
     "exhaustive": {
-        "preferred_models": ["gpt-4o", "o1-preview", "o3-mini"],  # Most capable
+        "preferred_models": ["gpt-5.6-sol", "model-router", "gpt-5.4"],  # Most capable
         "temperature": 0.7,  # Most creative
         "max_tokens": 8000,
         "use_reasoning_model": True,  # Use reasoning models when available
@@ -66,7 +72,7 @@ class ModelConfigService:
     - Depth-specific model preferences
     - Intelligent fallback to available models
     - Temperature and token limits by depth
-    - Support for reasoning models (o1, o3)
+    - Support for reasoning-class models (reasoning models ignore sampling temperature)
     """
     
     def __init__(self, available_deployments: Optional[List[Dict[str, Any]]] = None):
@@ -74,7 +80,8 @@ class ModelConfigService:
         Initialize model config service.
         
         Args:
-            available_deployments: List of available deployment info dicts
+            available_deployments: List of available deployment info dicts (the accelerator's deployment
+                aliases: ``deployment_name``, ``model_name``, ``model_type``)
         """
         self.available_deployments = available_deployments or []
         self._deployment_map = self._build_deployment_map()
@@ -188,7 +195,7 @@ class ModelConfigService:
             if deployment_model == model_name_lower:
                 return True
             
-            # Partial match (e.g., 'gpt-4o' matches 'gpt-4o-2024-05-13')
+            # Partial match (e.g., 'gpt-5.4' matches 'gpt-5.4-2026-03-05')
             if model_name_lower in deployment_model or deployment_model.startswith(model_name_lower):
                 return True
         
@@ -221,35 +228,36 @@ class ModelConfigService:
     def _get_fallback_model(self) -> str:
         """
         Get fallback model when no preferred models are available.
+
+        Prefers a current-generation ``gpt-5`` chat deployment, then any other chat deployment, and finally the
+        accelerator's default specialist alias.
         
         Returns:
             Fallback model name
         """
-        # Try to find any GPT-4 variant
-        for deployment in self.available_deployments:
-            model_name = deployment.get("model_name", "").lower()
-            if "gpt-4" in model_name:
-                return deployment.get("model_name", "")
-        
-        # Try GPT-3.5
-        for deployment in self.available_deployments:
-            model_name = deployment.get("model_name", "").lower()
-            if "gpt-3" in model_name or "gpt-35" in model_name:
-                return deployment.get("model_name", "")
-        
-        # Last resort: use first available chat model
-        for deployment in self.available_deployments:
-            if deployment.get("model_type") == "chat":
-                logger.warning(f"Using last-resort fallback: {deployment.get('model_name')}")
-                return deployment.get("model_name", "")
+        chat_models = [
+            deployment.get("model_name", "")
+            for deployment in self.available_deployments
+            if deployment.get("model_type", "chat") == "chat" and deployment.get("model_name")
+        ]
+
+        # Prefer the current model generation
+        for model_name in chat_models:
+            if model_name.lower().startswith("gpt-5"):
+                return model_name
+
+        # Last resort: use the first available chat model
+        if chat_models:
+            logger.warning(f"Using last-resort fallback: {chat_models[0]}")
+            return chat_models[0]
         
         # If no deployments at all, return default
-        logger.error("No chat deployments available! Using default 'gpt-4o'")
-        return "gpt-4o"
+        logger.error("No chat deployments available! Using default 'gpt-5.4'")
+        return "gpt-5.4"
     
     def _is_reasoning_model(self, model_name: str) -> bool:
         """
-        Check if a model is a reasoning model (o1, o3 series).
+        Check if a model is a reasoning-class model.
         
         Args:
             model_name: Model name
@@ -257,8 +265,7 @@ class ModelConfigService:
         Returns:
             True if reasoning model
         """
-        model_name_lower = model_name.lower()
-        return any(prefix in model_name_lower for prefix in ["o1-", "o3-", "o1preview", "o3mini"])
+        return is_reasoning_model(model_name)
     
     def get_available_models_for_depth(self, depth: str) -> List[Dict[str, Any]]:
         """

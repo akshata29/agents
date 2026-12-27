@@ -1,0 +1,33 @@
+# Repository-level developer tooling configuration (P00-T02).
+#
+# This file is intentionally NOT a buildable distribution. It carries the shared
+# pytest and ruff configuration and documents the two isolated environments:
+#
+#   .venv-maf128  - MAF 1.28 GA build: `pip install -e ./accelerator_common`
+#                   (see constraints-maf128.txt). Never used for legacy apps.
+#   .venv-legacy  - frozen pre-GA legacy build: per-app backend/constraints-legacy.txt.
+#                   Never used for accelerator_common or any MAF 1.28 work.
+#
+# The two environments are never mixed.
+
+[tool.pytest.ini_options]
+# Only applies when pytest is run from the repository root with no per-app config.
+# Per-app backends run their own suites (`pytest <app>/backend/tests`).
+asyncio_mode = "auto"
+testpaths = ["accelerator_common/tests", "scripts/tests"]
+addopts = "-ra"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = [
+    ".venv-maf128",
+    ".venv-legacy",
+    "finagent_dynamic_app/backend_dotnet",
+    "node_modules",
+]
+
+[tool.ruff.lint]
+# Syntax / correctness focused baseline. Style rules are not enforced on legacy code.
+select = ["E9", "F63", "F7", "F82"]

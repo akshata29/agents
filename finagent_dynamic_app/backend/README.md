@@ -29,15 +29,14 @@ backend/
 │   ├── models/
 │   │   └── task_models.py         # Plan, Step, Message models
 │   ├── persistence/
-│   │   ├── memory_store_base.py   # Abstract interface
-│   │   └── cosmos_memory.py       # CosmosDB implementation
+│   │   └── finagent_state_repository.py  # Typed FinAgent repository over accelerator_common CosmosStore (+ read-only legacy fallback)
 │   ├── services/
 │   │   └── task_orchestrator.py   # Bridge MAF workflows ↔ Cosmos
 │   ├── routers/
 │   │   └── orchestration.py       # API endpoints
 │   └── infra/
 │       ├── settings.py             # Configuration
-│       └── telemetry.py            # Logging/monitoring
+│       └── model_params.py         # Model parameter compatibility
 ├── requirements.txt
 └── .env.example
 ```
@@ -47,17 +46,8 @@ backend/
 ### 1. Install Dependencies
 
 ```powershell
-# Create virtual environment
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-
-# Install packages
-pip install -r requirements.txt
-
-# Install Microsoft Agent Framework (from parent directory)
-cd ..\..\framework
-pip install -e .
-cd ..\finagent_dynamic_app\backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -c constraints-local-maf128.txt
 ```
 
 ### 2. Configure Environment
@@ -71,15 +61,62 @@ notepad .env
 ```
 
 Required configuration:
-- `AZURE_OPENAI_ENDPOINT` - Your Azure OpenAI endpoint
-- `AZURE_OPENAI_API_KEY` - Azure OpenAI API key  
-- `COSMOSDB_ENDPOINT` - Cosmos DB endpoint URL
+- `APIM_GATEWAY_URL` + `APIM_AUDIENCE_SCOPE` - Keyless AI gateway (or `AZURE_AI_PROJECT_ENDPOINT` for a Foundry project endpoint)
+- `MODEL_PLANNER` / `MODEL_SPECIALIST` / `MODEL_SYNTHESIZER` / `MODEL_FAST` - Model deployment aliases
+- `COSMOSDB_ENDPOINT` - Cosmos DB endpoint URL (keyless: managed identity / developer login, no account key)
+- `AZURE_TENANT_ID` / `AZURE_AUTH_CLIENT_ID` - Entra tenant and delegated web API audience
+- `ACCELERATOR_STATE_CONTAINER` / `COSMOS_DB_CONTAINER` - Shared state container (all writes) / legacy container (read-only fallback)
+
+Model and Cosmos access use Microsoft Entra ID, not Azure-service keys. The FMP
+integration uses the separately configured third-party `FMP_API_KEY`.
+
+Plan approval defaults to required (`REQUIRE_PLAN_APPROVAL=true`), followed by
+separate step approvals. The existing `accelerator_state` database must contain
+`finagent_sessions`, `maf_checkpoints` and `hitl_approval_audit`. Both approval
+containers partition by `/workflow_run_id`; checkpoint TTL is 30 days and audit
+has no TTL. The application never creates containers or deletes audit records.
+The caller's Cosmos data role needs read/create/replace on checkpoints and
+read/create on audit, as well as the existing session access. No automatic
+in-memory or file fallback is used if Cosmos is unavailable.
+
+For an explicitly local development run only, native MAF file checkpoint
+payloads can be selected before launching the backend:
+
+```powershell
+$env:ACCEL_PROFILE = "local"
+$env:OBS_ENVIRONMENT = "local"
+$env:FINAGENT_CHECKPOINT_STORAGE = "file"
+pwsh .\start.ps1
+```
+
+The ignored `.finagent-checkpoints` directory is relative to the backend
+working directory and contains potentially sensitive research content; secure
+its filesystem permissions and reuse the same directory after a restart.
+Cosmos still stores session state, conditional checkpoint manifests/claims and
+the immutable approval audit. This mode is **not offline** and is not evidence
+of Cosmos checkpoint-payload acceptance. It is never selected automatically;
+missing or altered local payloads fail closed. Local payloads are not
+automatically deleted.
+
+An interrupted decision or uncertain step execution can leave its workflow
+locked. Investigate the checkpoint, audit and step state before any operator
+recovery; the application does not automatically unlock or replay uncertain
+work. Audit records include the validated approver identity and claims hash,
+not the bearer token. Sensitive telemetry must be off for an approval.
+An authenticated plan owner can inspect
+`GET /api/plans/{session_id}/{plan_id}/recovery`: `active_or_interrupted`
+does not distinguish a live worker from a stopped one. Stop all relevant
+workers and obtain a separate explicit recovery decision before any manual
+intervention; inspection itself neither releases the lock nor starts work.
+MAF `load` is intentionally restricted to a checkpoint claimed by the
+current resume. Read-only lineage inspection is separate; explicit checkpoint
+deletion is refused and Cosmos TTL governs cloud checkpoint expiry.
 
 ### 3. Run the Server
 
 ```powershell
 # Start the API server
-uvicorn app.main:app --reload --port 8000
+pwsh .\start.ps1
 ```
 
 API will be available at:
@@ -93,14 +130,11 @@ API will be available at:
 ```http
 POST /api/input_task
 Content-Type: application/json
+Authorization: Bearer <delegated-api-access-token>
 
 {
-  "objective": "Analyze MSFT stock comprehensively",
-  "user_id": "user123",
-  "session_id": "session-abc-123",
-  "metadata": {
-    "ticker": "MSFT"
-  }
+  "description": "Analyze MSFT stock comprehensively",
+  "ticker": "MSFT"
 }
 ```
 
@@ -111,16 +145,32 @@ Response: Plan with pending steps
 GET /api/plans/{session_id}/{plan_id}
 ```
 
+### Approve/Reject the Reviewed Plan
+```http
+POST /api/approve_plan
+Content-Type: application/json
+Authorization: Bearer <delegated-api-access-token>
+
+{
+  "plan_id": "plan-123",
+  "session_id": "session-abc-123",
+  "approved": true,
+  "approval_hash": "<plan_approval_hash from the reviewed plan>"
+}
+```
+
 ### Approve/Reject Step
 ```http
 POST /api/approve_step
 Content-Type: application/json
+Authorization: Bearer <delegated-api-access-token>
 
 {
   "step_id": "step-123",
+  "plan_id": "plan-123",
   "session_id": "session-abc-123",
-  "status": "approved",
-  "feedback": "Optional feedback"
+  "approved": true,
+  "approval_hash": "<approval_hash from the reviewed step>"
 }
 ```
 
@@ -135,8 +185,8 @@ GET /api/messages/{session_id}?plan_id={plan_id}
 ```
 POST /api/input_task
 {
-  "objective": "Create comprehensive financial analysis for AAPL",
-  "metadata": {"ticker": "AAPL"}
+  "description": "Create comprehensive financial analysis for AAPL",
+  "ticker": "AAPL"
 }
 ```
 
@@ -145,12 +195,18 @@ POST /api/input_task
 - Planner uses the ReAct-style planning rules to generate 3-6 steps
 - Steps stored in CosmosDB with status = `pending`
 
-### 3. User Reviews and Approves Steps
+### 3. User Reviews and Approves the Plan and Steps
+Approve the current `plan_approval_hash` first. Save and review any changed
+action or feedback before approving a step; changing the plan requires a new
+plan approval.
 ```
 POST /api/approve_step
 {
   "step_id": "step-1",
-  "status": "approved"
+  "plan_id": "plan-1",
+  "session_id": "session-1",
+  "approved": true,
+  "approval_hash": "<approval_hash from the reviewed step>"
 }
 ```
 
@@ -303,7 +359,7 @@ See main [GETTING_STARTED.md](../GETTING_STARTED.md) for deployment instructions
 Microsoft Agent Framework already provides `agent_framework.BaseAgent` - we use that.
 
 ### Why No AgentFactory Class?
-Our `app.maf.MAFAgentFactory` wraps the native MAF `ChatAgent`, so no additional factory layer is needed.
+Our `app.maf.MAFAgentFactory` builds native GA MAF `Agent` instances over `accelerator_common.FoundryRuntimeFactory`, so no additional factory layer is needed.
 
 ### Why No Custom Planner?
 `app.maf.MAFDynamicPlanner` builds on the Microsoft Agent Framework planning utilities, so we reuse it instead of reinventing planning logic.

@@ -4,6 +4,7 @@ import type { AgentMessage } from '../lib/api';
 import { apiClient, type ChatStatusResponse } from '../lib/api';
 import type { ChatRunResult } from './chatTypes';
 import { useChatStream } from './useChatStream';
+import { acceptPlanSnapshot } from './planFreshness';
 
 interface RunStreamProps {
   taskId: string;
@@ -19,53 +20,49 @@ export function RunStream({ taskId, sessionId, hubUrl, group, onComplete }: RunS
   const [pollError, setPollError] = useState<string | null>(null);
   const [status, setStatus] = useState<'running' | 'failed' | 'done'>('running');
   const [fallbackMessages, setFallbackMessages] = useState<AgentMessage[]>([]);
-  const [fallbackPlan, setFallbackPlan] = useState<ChatStatusResponse['plan'] | null>(null);
+  const [activePlan, setActivePlan] = useState<ChatStatusResponse['plan'] | null>(null);
   const hasEmittedComplete = useRef(false);
 
   useEffect(() => {
     hasEmittedComplete.current = false;
     setStatus('running');
     setFallbackMessages([]);
-    setFallbackPlan(null);
+    setActivePlan(null);
     setPollError(null);
   }, [taskId, sessionId]);
 
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
     let intervalId: ReturnType<typeof setInterval> | undefined;
 
     const fetchStatus = async () => {
+      if (inFlight) return;
+      inFlight = true;
       setPolling(true);
       try {
         const snapshot = await apiClient.getChatStatus(taskId, sessionId);
         if (!cancelled) {
-          const { overall_status: overallStatus } = snapshot.plan;
-          setFallbackPlan(snapshot.plan);
-          setFallbackMessages(snapshot.messages);
-          if (overallStatus === 'completed') {
-            setStatus('done');
-          } else if (overallStatus === 'failed' || overallStatus === 'cancelled') {
-            setStatus('failed');
-          } else {
-            setStatus('running');
+          if (snapshot.plan.id === taskId && snapshot.plan.session_id === sessionId) {
+            setActivePlan(previous => acceptPlanSnapshot(previous, snapshot.plan));
           }
+          setFallbackMessages(snapshot.messages);
+          setPollError(null);
         }
-      } catch (error) {
+      } catch {
         if (!cancelled) {
-          console.warn('Chat status poll failed', error);
           setPollError('Unable to refresh status automatically.');
         }
       } finally {
+        inFlight = false;
         if (!cancelled) {
           setPolling(false);
         }
       }
     };
 
-    if (!streamState.connected) {
-      fetchStatus();
-      intervalId = setInterval(fetchStatus, 5000);
-    }
+    fetchStatus();
+    intervalId = setInterval(fetchStatus, 5000);
 
     return () => {
       cancelled = true;
@@ -73,26 +70,33 @@ export function RunStream({ taskId, sessionId, hubUrl, group, onComplete }: RunS
         clearInterval(intervalId);
       }
     };
-  }, [streamState.connected, sessionId, taskId]);
+  }, [sessionId, taskId]);
+
+  const messageList = useMemo(() => {
+    const messages = new Map<string, AgentMessage>();
+    for (const message of [...fallbackMessages, ...streamState.messages]) {
+      messages.set(message.id, message);
+    }
+    return [...messages.values()];
+  }, [streamState.messages, fallbackMessages]);
 
   useEffect(() => {
-    const currentStatus = streamState.plan?.overall_status;
-    if (!currentStatus) {
-      return;
+    const candidate = streamState.plan;
+    if (candidate?.id === taskId && candidate.session_id === sessionId) {
+      setActivePlan(previous => acceptPlanSnapshot(previous, candidate));
     }
+  }, [streamState.plan, taskId, sessionId]);
+
+  useEffect(() => {
+    const currentStatus = activePlan?.overall_status;
     if (currentStatus === 'completed') {
       setStatus('done');
     } else if (currentStatus === 'failed' || currentStatus === 'cancelled') {
       setStatus('failed');
+    } else if (currentStatus) {
+      setStatus('running');
     }
-  }, [streamState.plan?.overall_status]);
-
-  const messageList = useMemo(
-    () => (streamState.connected ? streamState.messages : fallbackMessages),
-    [streamState.connected, streamState.messages, fallbackMessages]
-  );
-
-  const activePlan = useMemo(() => streamState.plan ?? fallbackPlan, [streamState.plan, fallbackPlan]);
+  }, [activePlan?.overall_status]);
 
   const progress = useMemo(() => {
     const steps = activePlan?.steps ?? [];

@@ -1,145 +1,122 @@
-"""
-Session History API
+"""Session history endpoints (owner-scoped reads over the shared keyless Cosmos store).
 
-Endpoints for managing and retrieving advisor session history.
+* The caller is the authenticated principal; the former ``user_id`` query parameter is ignored (it was spoofable and
+  is not an identity). Another owner's session is indistinguishable from a missing one (404).
+* Records contain **redacted** transcripts only (the repository refuses anything else in a production-like process).
+* The history container is provisioned by infrastructure (``accelerator_state`` / ``advisor_sessions``); nothing here
+  creates a database or container. Without a configured store the routes answer 503 ``persistence_unavailable``.
 """
 
-from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import JSONResponse
+from __future__ import annotations
+
+import contextlib
+from typing import Dict, Iterator, List, Optional
+
 import structlog
+from azure.core.exceptions import AzureError
+from fastapi import APIRouter, Depends, Query
 
-from ..persistence.cosmos_memory import CosmosMemoryStore
+from ..auth import require_user
+from ..errors import InvalidRequest, PersistenceUnavailable, SessionNotFound, http_errors
+from ..models.ids import validate_session_id
 from ..models.persistence_models import AdvisorSession, SessionSearchResult
-from ..infra.settings import get_settings
+from ..persistence.advisor_repository import AdvisorSessionRepository
+from ..runtime import get_runtime
+from ..services.orchestration_service import peek_service
 
 logger = structlog.get_logger(__name__)
 
-router = APIRouter(prefix="/history", tags=["history"])
-
-# Initialize Cosmos DB store
-cosmos_store: Optional[CosmosMemoryStore] = None
+router = APIRouter(prefix="/history", tags=["history"], dependencies=[Depends(require_user)])
 
 
-async def get_cosmos_store() -> CosmosMemoryStore:
-    """Get or initialize Cosmos DB store."""
-    global cosmos_store
-    
-    if cosmos_store is None:
-        settings = get_settings()
-        cosmos_store = CosmosMemoryStore(
-            endpoint=settings.COSMOSDB_ENDPOINT,
-            database_name=settings.COSMOSDB_DATABASE,
-            container_name=settings.COSMOSDB_CONTAINER,
-            user_id="default_advisor",
-            tenant_id=settings.azure_tenant_id,
-            client_id=settings.azure_client_id,
-            client_secret=settings.azure_client_secret
-        )
-        await cosmos_store.initialize()
-    
-    return cosmos_store
+def get_repository() -> AdvisorSessionRepository:
+    """The session repository, or an explicit 503 when persistence is not configured."""
+    repository = get_runtime().repository
+    if repository is None:
+        raise PersistenceUnavailable("not_configured")
+    return repository
 
 
-@router.get("/sessions")
+def _clean_id(session_id: str) -> str:
+    try:
+        return validate_session_id(session_id)
+    except ValueError:
+        raise InvalidRequest("invalid_session_id") from None
+
+
+@contextlib.contextmanager
+def _storage_errors() -> Iterator[None]:
+    """A data-plane failure (network, auth, throttling ...) becomes 503 ``persistence_unavailable`` - never its text."""
+    try:
+        yield
+    except AzureError as exc:
+        logger.error("advisor.history.storage_error", error_type=type(exc).__name__)
+        raise PersistenceUnavailable("storage_error") from None
+
+
+@router.get("/sessions", response_model=List[SessionSearchResult])
 async def get_sessions(
-    user_id: Optional[str] = Query(None, description="Filter by user ID"),
-    status: Optional[str] = Query(None, description="Filter by status (active, completed, archived)"),
-    limit: int = Query(50, ge=1, le=100, description="Maximum number of sessions to return")
+    status: Optional[str] = Query(
+        None, pattern="^(active|completed|archived)$", description="Filter by status (active, completed, archived)"
+    ),
+    limit: int = Query(50, ge=1, le=100, description="Maximum number of sessions to return"),
+    owner: str = Depends(require_user),
+    repository: AdvisorSessionRepository = Depends(get_repository),
 ) -> List[SessionSearchResult]:
-    """
-    Get list of all sessions with optional filters.
-    Returns lightweight session summaries.
-    """
-    try:
-        store = await get_cosmos_store()
-        sessions = await store.get_all_sessions(
-            user_id=user_id,
-            limit=limit,
-            status=status
-        )
-        
-        logger.info(
-            "Retrieved sessions",
-            count=len(sessions),
-            user_id=user_id,
-            status=status
-        )
-        
+    """The caller's sessions as lightweight summaries (no transcript content), newest first."""
+    with http_errors("history.list_failed"), _storage_errors():
+        sessions = await repository.get_all_sessions(owner, limit=limit, status=status)
+        logger.info("advisor.history.listed", count=len(sessions), status=status)
         return sessions
-        
-    except Exception as e:
-        logger.error(f"Error retrieving sessions", error=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/sessions/{session_id}")
-async def get_session(session_id: str) -> AdvisorSession:
-    """
-    Get complete session data by ID.
-    Returns full session with transcript, analytics, and summaries.
-    """
-    try:
-        store = await get_cosmos_store()
-        session = await store.get_session(session_id)
-        
-        if not session:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Session {session_id} not found"
-            )
-        
-        logger.info("Retrieved session", session_id=session_id)
+@router.get("/sessions/{session_id}", response_model=AdvisorSession)
+async def get_session(
+    session_id: str,
+    owner: str = Depends(require_user),
+    repository: AdvisorSessionRepository = Depends(get_repository),
+) -> AdvisorSession:
+    """The caller's complete (redacted) session record. 404 when it is missing or belongs to someone else."""
+    with http_errors("history.read_failed"), _storage_errors():
+        session = await repository.get_session(_clean_id(session_id), owner)
+        if session is None:
+            raise SessionNotFound()
         return session
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(
-            "Error retrieving session",
-            error=str(e),
-            session_id=session_id
-        )
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.delete("/sessions/{session_id}")
-async def delete_session(session_id: str) -> JSONResponse:
-    """Delete a session by ID."""
-    try:
-        store = await get_cosmos_store()
-        await store.delete_session(session_id)
-        
-        logger.info("Session deleted", session_id=session_id)
-        return JSONResponse(
-            content={"message": f"Session {session_id} deleted successfully"}
-        )
-        
-    except Exception as e:
-        logger.error(
-            "Error deleting session",
-            error=str(e),
-            session_id=session_id
-        )
-        raise HTTPException(status_code=500, detail=str(e))
+async def delete_session(
+    session_id: str,
+    owner: str = Depends(require_user),
+    repository: AdvisorSessionRepository = Depends(get_repository),
+) -> Dict[str, str]:
+    """Delete the caller's persisted session (and drop its in-memory copy once the session has ended)."""
+    with http_errors("history.delete_failed"), _storage_errors():
+        clean = _clean_id(session_id)
+        if not await repository.delete_session(clean, owner):
+            raise SessionNotFound()
+        service = peek_service()
+        if service is not None:
+            live = service.find_state(owner, clean)
+            if live is not None and live.status == "ended":
+                service.discard(owner, clean)
+        logger.info("advisor.history.deleted", session_id=clean)
+        return {"message": f"Session {clean} deleted successfully"}
 
 
 @router.post("/sessions/{session_id}/archive")
-async def archive_session(session_id: str) -> JSONResponse:
-    """Archive a session (change status to 'archived')."""
-    try:
-        store = await get_cosmos_store()
-        await store.archive_session(session_id)
-        
-        logger.info("Session archived", session_id=session_id)
-        return JSONResponse(
-            content={"message": f"Session {session_id} archived successfully"}
-        )
-        
-    except Exception as e:
-        logger.error(
-            "Error archiving session",
-            error=str(e),
-            session_id=session_id
-        )
-        raise HTTPException(status_code=500, detail=str(e))
+async def archive_session(
+    session_id: str,
+    owner: str = Depends(require_user),
+    repository: AdvisorSessionRepository = Depends(get_repository),
+) -> Dict[str, str]:
+    """Archive the caller's session (status ``archived``)."""
+    with http_errors("history.archive_failed"), _storage_errors():
+        clean = _clean_id(session_id)
+        if not await repository.archive_session(clean, owner):
+            raise SessionNotFound()
+        logger.info("advisor.history.archived", session_id=clean)
+        return {"message": f"Session {clean} archived successfully"}
+
+
+__all__ = ["archive_session", "delete_session", "get_repository", "get_session", "get_sessions", "router"]

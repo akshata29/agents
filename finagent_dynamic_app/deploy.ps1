@@ -1,17 +1,17 @@
-# Unified Finagent Dynamic App Deployment Script
-# Deploys MCP Server + Backend + Frontend in one automated flow
+# Finagent Dynamic App image build entry point.
+# The legacy deployment path below is disabled; deployment requires the approved ACA topology.
 
 param(
-    [Parameter(Mandatory=$true)]
+    [Parameter(Mandatory=$false)]
     [string]$ResourceGroup,
     
-    [Parameter(Mandatory=$true)]
+    [Parameter(Mandatory=$false)]
     [string]$AcrName,
     
-    [Parameter(Mandatory=$true)]
+    [Parameter(Mandatory=$false)]
     [string]$AppServicePlanName,
     
-    [Parameter(Mandatory=$true)]
+    [Parameter(Mandatory=$false)]
     [string]$WebAppName,
     
     [Parameter(Mandatory=$false)]
@@ -27,10 +27,33 @@ param(
     [string]$McpApiKey = "",
     
     [Parameter(Mandatory=$false)]
-    [switch]$SkipMcpDeployment = $false
+    [switch]$SkipMcpDeployment = $false,
+
+    [Parameter(Mandatory=$false)]
+    [switch]$BuildOnly = $false
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($BuildOnly) {
+    $scriptDirectory = $PSScriptRoot
+    $repositoryRoot = Split-Path -Parent $scriptDirectory
+    $dockerfile = Join-Path $scriptDirectory "Dockerfile"
+
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        throw "Docker CLI not found. Install Docker and start its daemon to build the image."
+    }
+
+    Write-Host "Building FinAgent from repository root: $repositoryRoot" -ForegroundColor Yellow
+    & docker build --file $dockerfile --tag "finagent-dynamic-backend:latest" $repositoryRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw "FinAgent Docker build failed with exit code $LASTEXITCODE."
+    }
+    Write-Host "FinAgent image built locally; no deployment was performed." -ForegroundColor Green
+    return
+}
+
+throw "Legacy App Service deployment is disabled. Use the approved Caldova Container Apps topology through the deployment approval process."
 
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "Finagent Dynamic App - Unified Deployment" -ForegroundColor Cyan

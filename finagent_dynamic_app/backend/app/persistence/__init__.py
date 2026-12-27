@@ -1,10 +1,9 @@
 """
 Persistence Package
 
-Contains data access layer for CosmosDB and other storage backends.
+FinAgent's domain repository over the shared ``accelerator_common`` Cosmos store.
 """
 
-from .memory_store_base import MemoryStoreBase
-from .cosmos_memory import CosmosMemoryStore
+from .finagent_state_repository import FinAgentStateRepository
 
-__all__ = ["MemoryStoreBase", "CosmosMemoryStore"]
+__all__ = ["FinAgentStateRepository"]

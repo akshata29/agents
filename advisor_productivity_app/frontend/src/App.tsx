@@ -30,6 +30,7 @@ function App() {
   })
 
   // WebSocket connections
+  const [recordingNoticeAcknowledged, setRecordingNoticeAcknowledged] = useState(false)
   const [transcriptionWs, setTranscriptionWs] = useState<WebSocket | null>(null)
   const [sentimentWs, setSentimentWs] = useState<WebSocket | null>(null)
   const [entityWs, setEntityWs] = useState<WebSocket | null>(null)
@@ -39,7 +40,7 @@ function App() {
     // Initialize WebSocket connections when session starts
     if (sessionData.sessionActive) {
       // Transcription WebSocket
-      const transWs = new WebSocket(`${BACKEND_URL.replace('http', 'ws')}/transcription/ws/${sessionId}`)
+      const transWs = new WebSocket(`${BACKEND_URL.replace('http', 'ws')}/transcription/ws/${sessionId}?recording_notice_acknowledged=${recordingNoticeAcknowledged ? 'true' : 'false'}`)
       transWs.onmessage = (event) => {
         const data = JSON.parse(event.data)
         if (data.type === 'transcript_chunk') {
@@ -103,9 +104,15 @@ function App() {
         recWs.close()
       }
     }
-  }, [sessionData.sessionActive, sessionId])
+  }, [sessionData.sessionActive, sessionId, recordingNoticeAcknowledged])
 
   const handleStartSession = () => {
+    // Recording notice: the advisor must confirm all participants have been told the call is transcribed.
+    const acknowledged = window.confirm(
+      'This session will be recorded and transcribed. Confirm that all participants have been notified and consent to recording.'
+    )
+    if (!acknowledged) return
+    setRecordingNoticeAcknowledged(true)
     setSessionData(prev => ({ ...prev, sessionActive: true }))
   }
 

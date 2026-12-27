@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import Dict, Iterable, List, Optional, Set
+
+import structlog
+from accelerator_common.hitl.approvals import ApprovalActor
 
 from ..models.chat_models import ChatEventPayload, ChatRunSnapshot
 from ..models.task_models import HumanFeedback, PlanStatus, Step, StepStatus
 from .chat_pubsub import ChatPubSubPublisher
 from .task_orchestrator import TaskOrchestrator
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
+
+
+class RunAlreadyActiveError(RuntimeError):
+    """A plan already has an active chat worker."""
 
 
 class ChatRunManager:
@@ -35,12 +41,24 @@ class ChatRunManager:
         user_id: str,
         orchestrator: TaskOrchestrator,
         publisher: ChatPubSubPublisher,
+        approved_step_ids: Optional[Set[str]] = None,
+        approved_step_hashes: Optional[Dict[str, str]] = None,
+        actor: Optional[ApprovalActor] = None,
+        assertion: Optional[str] = None,
     ) -> None:
-        """Start sequential execution for the supplied plan if not already running."""
+        """Start sequential execution for the supplied plan if not already running.
+
+        ``approved_step_ids`` is the set of steps the caller explicitly approved. The run
+        executes only those steps and stops at the first step that is not approved.
+        """
+        if approved_step_ids is None or approved_step_hashes is None:
+            raise ValueError("Explicit step approvals and reviewed hashes are required")
+        if set(approved_step_hashes) != approved_step_ids:
+            raise ValueError("Each approved step requires its reviewed hash")
         async with self._task_lock:
             if self.is_running(task_id):
                 logger.info("Chat run already active", task_id=task_id)
-                return
+                raise RunAlreadyActiveError("A run is already active for this plan")
 
             cancel_event = asyncio.Event()
             worker = asyncio.create_task(
@@ -51,11 +69,15 @@ class ChatRunManager:
                     orchestrator=orchestrator,
                     publisher=publisher,
                     cancel_event=cancel_event,
+                    approved_step_ids=set(approved_step_ids),
+                    approved_step_hashes=dict(approved_step_hashes),
+                    actor=actor,
+                    assertion=assertion,
                 )
             )
             self._tasks[task_id] = worker
             self._cancel_signals[task_id] = cancel_event
-            worker.add_done_callback(lambda _: self._cleanup(task_id))
+            worker.add_done_callback(lambda finished: self._cleanup(task_id, finished))
             logger.info("Chat run started", task_id=task_id)
 
     async def cancel_run(
@@ -72,9 +94,22 @@ class ChatRunManager:
         logger.info("Cancellation signal raised", task_id=task_id)
         return True
 
-    def _cleanup(self, task_id: str) -> None:
-        self._tasks.pop(task_id, None)
-        self._cancel_signals.pop(task_id, None)
+    def _cleanup(self, task_id: str, finished: asyncio.Task) -> None:
+        if self._tasks.get(task_id) is finished:
+            self._tasks.pop(task_id, None)
+            self._cancel_signals.pop(task_id, None)
+
+    async def shutdown(self) -> None:
+        """Stop owned workers before their publisher and orchestrator are closed."""
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=5)
+            if pending:
+                logger.warning("Chat workers did not stop before shutdown", count=len(pending))
+        self._tasks.clear()
+        self._cancel_signals.clear()
 
     async def _run_plan(
         self,
@@ -85,6 +120,10 @@ class ChatRunManager:
         orchestrator: TaskOrchestrator,
         publisher: ChatPubSubPublisher,
         cancel_event: asyncio.Event,
+        approved_step_ids: Optional[Set[str]] = None,
+        approved_step_hashes: Optional[Dict[str, str]] = None,
+        actor: Optional[ApprovalActor] = None,
+        assertion: Optional[str] = None,
     ) -> None:
         """Execute all steps sequentially, publishing updates along the way."""
         logger.info(
@@ -123,6 +162,15 @@ class ChatRunManager:
                 }:
                     continue
 
+                # Never auto-approve a step the caller did not explicitly approve.
+                if step.id not in (approved_step_ids or set()):
+                    logger.info(
+                        "Chat run halted: step awaiting explicit approval",
+                        step_id=step.id,
+                        task_id=task_id,
+                    )
+                    break
+
                 await self._publish_step_event(
                     publisher,
                     task_id=task_id,
@@ -136,27 +184,29 @@ class ChatRunManager:
                     plan_id=task_id,
                     session_id=session_id,
                     approved=True,
+                    approval_hash=(approved_step_hashes or {}).get(step.id),
                 )
 
                 try:
-                    result = await orchestrator.handle_step_approval(feedback)
+                    result = await orchestrator.handle_step_approval(feedback, actor=actor, assertion=assertion)
                     logger.info(
                         "Step executed via autorun",
                         step_id=step.id,
                         task_id=task_id,
                         success=result.success,
                     )
-                except Exception as exc:  # pragma: no cover - defensive logging
-                    logger.exception("Autonomous step execution failed", step_id=step.id, task_id=task_id)
+                except Exception as exc:
+                    logger.error("Autonomous step execution failed", step_id=step.id, error_type=type(exc).__name__)
+                    safe_error = "Step execution failed or its approval no longer matches. Review the plan."
                     await self._publish_step_event(
                         publisher,
                         task_id=task_id,
                         session_id=session_id,
                         event_type="step_failed",
                         step=step,
-                        extra={"error": str(exc)},
+                        extra={"error": safe_error},
                     )
-                    await self._mark_failed(orchestrator, publisher, task_id, session_id, error=str(exc))
+                    await self._mark_failed(orchestrator, publisher, task_id, session_id, error=safe_error)
                     return
 
                 snapshot = await self._snapshot(orchestrator, task_id, session_id)
@@ -187,6 +237,12 @@ class ChatRunManager:
                     session_id=session_id,
                     processed_ids=processed_messages,
                 )
+                if not result.success:
+                    await self._mark_failed(
+                        orchestrator, publisher, task_id, session_id,
+                        error="A step did not complete. Review the plan and service access.",
+                    )
+                    return
 
             final_snapshot = await self._snapshot(orchestrator, task_id, session_id)
             if final_snapshot:
@@ -198,6 +254,15 @@ class ChatRunManager:
                     snapshot=final_snapshot,
                 )
 
+        except Exception as exc:
+            logger.error("Autonomous chat run failed", task_id=task_id, error_type=type(exc).__name__)
+            try:
+                await self._mark_failed(
+                    orchestrator, publisher, task_id, session_id,
+                    error="The run could not continue. Check service access and review the plan.",
+                )
+            except Exception as mark_exc:
+                logger.error("Unable to persist run failure", error_type=type(mark_exc).__name__)
         finally:
             logger.info("Autonomous chat execution complete", task_id=task_id)
 
@@ -282,10 +347,14 @@ class ChatRunManager:
         task_id: str,
         session_id: str,
     ) -> None:
-        plan = await orchestrator.cosmos.get_plan(task_id, session_id)
-        if plan:
-            plan.overall_status = PlanStatus.CANCELLED
-            await orchestrator.cosmos.update_plan(plan)
+        async with orchestrator.lock_plan(task_id) as lease:
+            plan = await orchestrator.cosmos.get_plan(task_id, session_id)
+            if plan:
+                await lease.begin("chat_cancel", session_id=session_id, target_id=task_id)
+                plan.overall_status = PlanStatus.CANCELLED
+                await orchestrator.cosmos.update_plan(plan)
+                await lease.advance("persisted")
+                lease.unsafe = False
         payload = ChatEventPayload(
             type="run_cancelled",
             task_id=task_id,
@@ -303,10 +372,14 @@ class ChatRunManager:
         *,
         error: str,
     ) -> None:
-        plan = await orchestrator.cosmos.get_plan(task_id, session_id)
-        if plan:
-            plan.overall_status = PlanStatus.FAILED
-            await orchestrator.cosmos.update_plan(plan)
+        async with orchestrator.lock_plan(task_id) as lease:
+            plan = await orchestrator.cosmos.get_plan(task_id, session_id)
+            if plan:
+                await lease.begin("chat_failure", session_id=session_id, target_id=task_id)
+                plan.overall_status = PlanStatus.FAILED
+                await orchestrator.cosmos.update_plan(plan)
+                await lease.advance("persisted")
+                lease.unsafe = False
         payload = ChatEventPayload(
             type="run_failed",
             task_id=task_id,

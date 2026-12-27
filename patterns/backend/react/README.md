@@ -191,9 +191,14 @@ results = await run_deep_research_orchestration(
 ### Required Environment Variables
 
 ```bash
-# Azure AI Foundry Project
-AZURE_AI_PROJECT_ENDPOINT=https://<foundry>.services.ai.azure.com/api/projects/<project>
-AZURE_AI_MODEL_DEPLOYMENT_NAME=gpt-4o-mini
+# Model access (keyless): APIM AI gateway ...
+APIM_GATEWAY_URL=https://<apim-name>.azure-api.net
+APIM_AUDIENCE_SCOPE=<gateway-app-id>/.default
+AZURE_TENANT_ID=<tenant-id>
+# ... or direct to the Foundry project when APIM_GATEWAY_URL is unset
+# AZURE_AI_PROJECT_ENDPOINT=https://<foundry>.services.ai.azure.com/api/projects/<project>
+# Role -> deployment (ModelAliasResolver); demo agents use PATTERNS_MODEL_ROLE (default: fast)
+# MODEL_FAST=gpt-5.4-mini
 ```
 
 ### Optional Configuration
@@ -292,13 +297,13 @@ Domain Distribution:
 
 ### Technologies
 
-- **Agent Framework**: `agent-framework`, `agent-framework-azure-ai`
-- **Azure Services**: Azure AI Foundry, Azure OpenAI, Application Insights
+- **Agent Framework**: `agent-framework-core`, `agent-framework-orchestrations`, `agent-framework-openai` / `-foundry` (via `accelerator_common`)
+- **Azure Services**: Azure AI Foundry (through the APIM AI gateway), Application Insights
 - **Tools**: 
-  - `HostedWebSearchTool` (Bing Grounding)
-  - `HostedMCPTool` (Microsoft Learn)
-  - `HostedFileSearchTool` (Vector/File Search)
-  - `HostedCodeInterpreterTool` (Python execution)
+  - `client.get_web_search_tool()` (web search)
+  - `MCPStreamableHTTPTool` (Microsoft Learn MCP)
+  - `client.get_file_search_tool(...)` (Vector/File Search)
+  - `client.get_code_interpreter_tool()` (Python execution)
 - **Workflows**: `ConcurrentBuilder` for parallel agent execution
 - **Authentication**: `DefaultAzureCredential` (supports managed identity, Azure CLI, etc.)
 

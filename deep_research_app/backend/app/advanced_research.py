@@ -6,17 +6,42 @@ Implements Phase 2 capabilities:
 2. Multi-perspective analysis (Technical Expert, Business Analyst, Critic)
 3. Fact-checking layer with claim verification
 4. Source quality tiers and assessment
+
+Every model call goes through the GA ``ResearchRuntime`` (``accelerator_common`` keyless / APIM route): the
+``model`` argument is the UI-selected deployment alias, mapped to a model *role*; sampling parameters are
+adjusted for reasoning-class models by the shared model rules. Model failures raise ``ResearchModelError``,
+whose message never contains prompt or document text.
 """
 
-import asyncio
 import structlog
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass
 from enum import Enum
 
 from .services.tavily_search_service import ensure_source_dict
 
 logger = structlog.get_logger(__name__)
+
+
+async def _ask_model(
+    runtime: Any,
+    model: Optional[str],
+    *,
+    name: str,
+    instructions: str,
+    prompt: str,
+    purpose: str,
+    temperature: float,
+) -> str:
+    """One GA agent call through the shared runtime (role chosen from the UI deployment alias)."""
+    return await runtime.ask(
+        runtime.role_for_deployment(model),
+        name=name,
+        instructions=instructions,
+        prompt=prompt,
+        purpose=purpose,
+        temperature=temperature,
+    )
 
 
 # ============================================================
@@ -174,8 +199,8 @@ async def analyze_research_gaps(
     iteration: int,
     previous_findings: str,
     previous_sources: List[Any],
-    azure_client: Any,
-    model: str
+    runtime: Any,
+    model: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Analyze gaps in current research to guide next iteration.
@@ -185,8 +210,8 @@ async def analyze_research_gaps(
         iteration: Current iteration number
         previous_findings: Findings from previous iteration
         previous_sources: Sources from previous iteration
-        azure_client: Azure OpenAI client
-        model: Model deployment name
+        runtime: ``ResearchRuntime`` (GA agents over the shared keyless/APIM factory)
+        model: UI-selected deployment alias (mapped to a model role); ``None`` uses the default role
         
     Returns:
         Dict with gap analysis and next iteration focus areas
@@ -201,6 +226,9 @@ async def analyze_research_gaps(
         "tier_3": len([a for a in source_assessments if a.tier == SourceTier.TIER_3]),
         "tier_4": len([a for a in source_assessments if a.tier == SourceTier.TIER_4])
     }
+
+    # Truncate for the context window (outside the f-string so no code comment leaks into the prompt)
+    findings_excerpt = previous_findings[:3000]
     
     gap_analysis_prompt = f"""You are a research quality analyst. Analyze the following research findings and identify gaps for deeper investigation.
 
@@ -208,7 +236,7 @@ Research Topic: {topic}
 Iteration: {iteration}/5
 
 Current Findings:
-{previous_findings[:3000]}  # Truncate for context window
+{findings_excerpt}
 
 Source Quality Distribution:
 - Tier 1 (Peer-reviewed): {tier_counts['tier_1']}
@@ -234,20 +262,18 @@ SOURCE_QUALITY_NEEDS:
 - [Specify what types of sources we need: "more peer-reviewed", "official documentation", etc.]
 """
     
-    response = await asyncio.to_thread(
-        azure_client.chat.completions.create,
-        model=model,
-        messages=[
-            {"role": "system", "content": "You are an expert research analyst specializing in identifying knowledge gaps."},
-            {"role": "user", "content": gap_analysis_prompt}
-        ],
-        temperature=0.3  # Lower temperature for analytical task
+    gap_analysis = await _ask_model(
+        runtime,
+        model,
+        name="gap-analyst",
+        instructions="You are an expert research analyst specializing in identifying knowledge gaps.",
+        prompt=gap_analysis_prompt,
+        purpose="gap analysis",
+        temperature=0.3,  # Lower temperature for analytical task (omitted on reasoning-class models)
     )
     
-    gap_analysis = response.choices[0].message.content
-    
     logger.info(
-        f"Gap analysis completed",
+        "Gap analysis completed",
         iteration=iteration,
         source_tiers=tier_counts
     )
@@ -380,16 +406,16 @@ CRITICAL ENHANCEMENTS: [Provide specific recommendations]
 
 async def multi_perspective_analysis(
     report: str,
-    azure_client: Any,
-    model: str
+    runtime: Any,
+    model: Optional[str] = None
 ) -> Dict[str, str]:
     """
     Analyze research report from multiple expert perspectives.
     
     Args:
         report: Research report to analyze
-        azure_client: Azure OpenAI client
-        model: Model deployment name
+        runtime: ``ResearchRuntime`` (GA agents over the shared keyless/APIM factory)
+        model: UI-selected deployment alias (mapped to a model role); ``None`` uses the default role
         
     Returns:
         Dict with reviews from each perspective
@@ -404,17 +430,15 @@ async def multi_perspective_analysis(
         prompt_config = PERSPECTIVE_PROMPTS[role]
         task_prompt = prompt_config["task"].format(report=report[:4000])  # Truncate for context
         
-        response = await asyncio.to_thread(
-            azure_client.chat.completions.create,
-            model=model,
-            messages=[
-                {"role": "system", "content": prompt_config["system"]},
-                {"role": "user", "content": task_prompt}
-            ],
-            temperature=0.4
+        perspectives[role.value] = await _ask_model(
+            runtime,
+            model,
+            name=f"perspective-{role.value.replace('_', '-')}",
+            instructions=prompt_config["system"],
+            prompt=task_prompt,
+            purpose=f"{role.value} review",
+            temperature=0.4,
         )
-        
-        perspectives[role.value] = response.choices[0].message.content
         logger.info(f"  ✓ {role.value} review completed")
     
     logger.info("✅ Multi-perspective analysis completed")
@@ -428,19 +452,22 @@ async def multi_perspective_analysis(
 async def fact_check_claims(
     report: str,
     sources: List[Any],
-    azure_client: Any,
-    model: str,
-    tavily_search_service: Any
+    runtime: Any,
+    model: Optional[str] = None,
+    tavily_search_service: Any = None
 ) -> Dict[str, Any]:
     """
     Extract and verify key claims from research report.
+
+    The verification step is a model *assessment* against the source counts and tiers - it is not an
+    independent web verification, and ``tavily_search_service`` is accepted only for call compatibility.
     
     Args:
         report: Research report
         sources: Original sources used
-        azure_client: Azure OpenAI client
-        model: Model deployment name
-        tavily_search_service: Tavily search service for verification
+        runtime: ``ResearchRuntime`` (GA agents over the shared keyless/APIM factory)
+        model: UI-selected deployment alias (mapped to a model role); ``None`` uses the default role
+        tavily_search_service: Optional (unused) search service, kept for call compatibility
         
     Returns:
         Dict with claim verification results
@@ -466,17 +493,15 @@ CITED: [Yes/Partially/No]
 CLAIM 2: ...
 """
     
-    claims_response = await asyncio.to_thread(
-        azure_client.chat.completions.create,
-        model=model,
-        messages=[
-            {"role": "system", "content": "You are a fact-checking analyst extracting verifiable claims."},
-            {"role": "user", "content": extraction_prompt}
-        ],
-        temperature=0.2
+    extracted_claims = await _ask_model(
+        runtime,
+        model,
+        name="claim-extractor",
+        instructions="You are a fact-checking analyst extracting verifiable claims.",
+        prompt=extraction_prompt,
+        purpose="claim extraction",
+        temperature=0.2,
     )
-    
-    extracted_claims = claims_response.choices[0].message.content
     logger.info("  Claims extracted for verification")
     
     # Step 2: Verify claims (simplified - in production would do actual verification searches)
@@ -496,17 +521,15 @@ EVIDENCE_QUALITY: [Strong/Moderate/Weak]
 RECOMMENDATION: [Accept/Flag for review/Requires additional sources]
 """
     
-    verification_response = await asyncio.to_thread(
-        azure_client.chat.completions.create,
-        model=model,
-        messages=[
-            {"role": "system", "content": "You are a fact-checking expert assessing claim verification."},
-            {"role": "user", "content": verification_prompt}
-        ],
-        temperature=0.2
+    verification_results = await _ask_model(
+        runtime,
+        model,
+        name="claim-verifier",
+        instructions="You are a fact-checking expert assessing claim verification.",
+        prompt=verification_prompt,
+        purpose="claim verification",
+        temperature=0.2,
     )
-    
-    verification_results = verification_response.choices[0].message.content
     
     logger.info("✅ Fact-checking completed")
     

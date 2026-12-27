@@ -1,0 +1,33 @@
+FROM python:3.11-slim
+
+# Build context = repository root:
+#   docker build -f accelerator_common/Dockerfile.smoke -t accel-common-smoke .
+# Proves that the base install (GA packages only, no preview extra) resolves, installs and
+# imports in a clean image, and that no preview package is pulled in. No secrets, no network
+# calls at run time.
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /src
+# H-06: install against the exact pinned constraint set that produced docs/architecture/verified-surface-*.json
+COPY constraints-maf128.txt /src/constraints-maf128.txt
+COPY accelerator_common/ /src/accelerator_common/
+
+# Public PyPI: the plan-target pins (core 1.28.0 etc.) are only guaranteed there (see pyproject note).
+RUN pip install --index-url https://pypi.org/simple/ -c /src/constraints-maf128.txt "/src/accelerator_common[dev]" \
+    && pip check
+
+RUN python -c "import accelerator_common as a; \
+from accelerator_common.settings import load_feature_flags; \
+from accelerator_common.identity import EasyAuthConfig; \
+from accelerator_common.foundry import ModelAliasResolver, ModelRole; \
+from accelerator_common.persistence import CosmosStore; \
+from accelerator_common.observability import configure_accelerator_observability; \
+print('accelerator_common', a.__version__, 'imports OK')"
+
+# Unit tests run in the image too (no network, no credentials).
+RUN python -m pytest /src/accelerator_common/tests -q -p no:cacheprovider
+
+CMD ["python", "-c", "import accelerator_common; print(accelerator_common.__version__)"]

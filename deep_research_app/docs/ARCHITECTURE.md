@@ -1,200 +1,82 @@
-# Deep Research Architecture
+# Architecture
 
-Understand how the Deep Research App stitches together a responsive UI, multi-agent orchestration, and optional persistence.
+Deep Research is a FastAPI backend plus a React single-page app. The backend runs the research on the **GA Microsoft Agent Framework** and talks to Azure only through keyless (Microsoft Entra) credentials from the shared `accelerator_common` package.
 
-## System Overview
+## System overview
 
-```
-Browser (React + Vite)
-    │  REST + WebSocket
-    ▼
-FastAPI Backend (Uvicorn)
-    │  Orchestration adapters
-    ▼
-Workflow Engine & MAF Executors
-    │  Agent invocations
-    ▼
-Agents + External Services
-    ├─ Azure OpenAI (LLM)
-    ├─ Tavily (web search)
-    └─ Cosmos DB / Application Insights (optional)
-```
-
-The frontend streams user intent to the backend, which launches one of three execution modes (YAML, code, or MAF workflow). Results stream back to the UI in real time and can be persisted for replay.
-
-## Component Breakdown
-
-### Frontend (`frontend/`)
-
-- React + TypeScript single-page app built with Vite and Tailwind.
-- React Query handles REST calls; a lightweight WebSocket client handles streaming updates.
-- Key surfaces: Dashboard, New Research form, Workflow visualization, Execution Monitor.
-- Result views normalize output sections (plan, findings, summary, citations) regardless of execution mode.
-
-### Backend (`backend/app/`)
-
-- **`main.py`** exposes REST endpoints (`/api/research/start`, `/status`, `/list`) and a WebSocket hub.
-- **`routers/`** separates concerns for research execution, history, and health checks.
-- **`services/`** contains orchestration adapters for each execution mode plus persistence helpers.
-- **`persistence/`** (optional) saves canonical `ResearchRun` records to Cosmos DB.
-- **`settings.py`** centralizes configuration for Azure OpenAI, Tavily, CORS, telemetry, and Cosmos DB.
-
-### Orchestration Layer
-
-- **YAML Workflow Engine** loads `workflows/deep_research.yaml`, resolves variables, and enforces dependencies.
-- **Programmatic Orchestrator** uses helper functions (sequential, concurrent, ReAct) to stitch planner → researchers → synthesis chains.
-- **MAF Workflow** leverages `WorkflowBuilder` to model fan-out/fan-in graphs with typed messages and rich telemetry.
-
-### Agents & Tools
-
-- Planner, researcher variants, writer/synthesizer, reviewer, and optional fact-checker agents live under `backend/app/agents/`.
-- Agents call Azure OpenAI deployments; researchers optionally enrich context with Tavily results through helper modules.
-- Additional MCP tools or REST integrations register through configuration and can be reused across modes.
-
-## Execution Flow
-
-1. **Start** – Frontend posts `/api/research/start` with topic, depth, and execution mode; backend returns an `execution_id`.
-2. **Stream** – Frontend opens `ws://.../ws/research/{execution_id}` to receive status, task, and result events.
-3. **Orchestrate** – Backend selects the requested mode, invokes agents, and normalizes outputs into canonical sections.
-4. **Persist (optional)** – When Cosmos DB is configured, the final payload and workflow variables are upserted as a `ResearchRun` document.
-5. **Replay** – History requests hydrate the same structure used during live runs so archived sessions render identically to active ones.
-
-## Data Schema Highlights
-
-`ResearchRun` documents capture:
-
-| Field | Purpose |
-| --- | --- |
-| `id` | Execution UUID returned to the client. |
-| `mode` | `yaml`, `code`, or `maf_workflow` to identify orchestration strategy. |
-| `topic` | User-supplied research prompt. |
-| `result_sections` | Canonical dictionary (plan, findings, report, executive_summary, citations, validation). |
-| `task_results` | Chronological agent outputs keyed by agent identifier. |
-| `variables` | Final workflow variables for replay (YAML mode snapshot). |
-| `execution_details` | Durations, token usage, errors, and metadata surfaced in the UI. |
-
-## Observability and Telemetry
-
-- Structured logging emits `execution_id`, agent name, and step metadata for easy filtering.
-- Application Insights / OTLP exporters activate when `OBSERVABILITY_*` settings are provided.
-- Frontend visualizations mirror backend events, providing a real-time lens into progress and failures.
-
-## Security & Compliance
-
-- CORS origins, allowed headers, and credentials are controlled via environment variables.
-- Secrets stay in `.env`; production deployments should prefer Azure Key Vault or managed identity.
-- Cosmos DB persistence supports both key-based auth and Azure AD client credentials; ensure data retention policies align with customer requirements.
-
-## Extension Points
-
-- Add new agents by registering them in the agent factory and updating workflows or orchestration adapters.
-- Introduce additional data sources by wiring MCP tools or REST clients into the researcher agents.
-- Extend the UI by surfacing new result sections or metrics; the API already returns normalized structures for consumption.
-
-This architecture balances rapid experimentation with production-grade observability, making it easy to iterate on research workflows without sacrificing reliability.
-
-### Backend State
-```python
-active_executions: Dict[str, Dict[str, Any]] = {
-    "exec-123": {
-        "id": "exec-123",
-        "status": "running",
-        "start_time": "2024-01-01T00:00:00",
-        "request": {...},
-        "execution": WorkflowExecution(...)
-    }
-}
+```mermaid
+flowchart LR
+    UI["React SPA (Vite)"] -- "REST, optional WebSocket" --> API["FastAPI backend (app.main)"]
+    API --> FILES["/api/files and /api/sessions routers"]
+    FILES --> BLOB[("Blob Storage<br/>research-documents")]
+    FILES --> DI["Document Intelligence<br/>prebuilt-layout"]
+    API --> REPO["ResearchRepository"]
+    REPO --> COSMOS[("Cosmos DB<br/>accelerator_state / deep_research_sessions")]
+    API --> ENGINE["Execution engines<br/>GA graph | code pipeline"]
+    ENGINE --> RUNTIME["ResearchRuntime"]
+    RUNTIME --> FACTORY["accelerator_common<br/>FoundryRuntimeFactory"]
+    FACTORY -- "Entra token, x-model-role, store=False" --> APIM["APIM AI gateway"]
+    APIM --> MODELS["Foundry model deployments"]
+    ENGINE -. "optional, real" .-> TAVILY["Tavily web search"]
 ```
 
-### Frontend State
-```typescript
-// React Query cache
-- workflowInfo: WorkflowInfo
-- executionStatus: ExecutionStatus
-- health: HealthStatus
+## Components
 
-// Component local state
-- currentExecutionId: string
-- activeTab: 'new' | 'workflow' | 'monitor'
-- wsMessages: WebSocketMessage[]
-```
+| Component | Location | Responsibility |
+| --- | --- | --- |
+| Frontend | `frontend/src` | Research form, document manager, execution monitor (REST polling every 2 s, optional WebSocket), history, export |
+| API and pipelines | `backend/app/main.py` | Routes, run bookkeeping (`active_executions`), the code pipeline `execute_research_programmatically`, the graph runner `execute_maf_workflow_research_task`, WebSocket broadcast |
+| GA graph | `backend/app/maf_workflow.py` | `WorkflowBuilder(start_executor=...)` graph: planner → researcher_0..2 → synthesizer → reviewer → summarizer |
+| Orchestration helpers | `backend/app/maf/orchestrator.py`, `registry.py` | `SequentialBuilder` / `ConcurrentBuilder` from `agent_framework.orchestrations`; the registered planner/writer/reviewer/summarizer agents |
+| Model access | `backend/app/services/research_runtime.py` | One seam over `FoundryRuntimeFactory`: role mapping, content-free error type, JSON helpers |
+| Advanced passes | `backend/app/advanced_research.py` | Multi-perspective analysis, fact-check *assessment*, gap analysis (model calls through `ResearchRuntime`) |
+| Persistence | `backend/app/persistence/research_repository.py` | Sessions, runs and document metadata in Cosmos DB; optional read-only legacy location |
+| Identity | `backend/app/auth/principal.py` | Shared bearer-token authentication, ownership checks |
+| Uploads | `backend/app/services/{file_handler,document_intelligence_service,document_research_service}.py` | Blob storage, PDF/DOCX/text extraction, the document context given to the models |
+| Web fallback | `backend/app/services/tavily_search_service.py` | Real Tavily search when explicitly enabled; explicit unavailability otherwise |
+| Export | `backend/app/services/export_service.py` | Markdown, HTML and PDF of a finished report |
+| Telemetry | `backend/app/maf/observability.py` | Shared `accelerator_common` initialiser plus a content-free structured-log facade |
 
-## 🔐 Configuration Flow
+When a built frontend exists in `backend/static`, the backend also serves it (SPA fallback for non-API paths).
 
-```
-.env file
-    │
-    ├─ AZURE_OPENAI_API_KEY
-    ├─ AZURE_OPENAI_ENDPOINT
-    ├─ AZURE_OPENAI_DEPLOYMENT
-    │
-    ▼
-Settings (config/settings.py)
-    │
-    ├─ Load environment variables
-    ├─ Validate configuration
-    │
-    ▼
-Framework Components
-    │
-    ├─ AgentRegistry (uses settings)
-    ├─ Orchestrator (uses settings)
-    ├─ WorkflowEngine (uses settings)
-    │
-    ▼
-Agent Creation
-    │
-    └─ Agents use LLM credentials from settings
-```
+## Execution flow
 
-## 🎨 UI Component Hierarchy
+1. **Upload**: `POST /api/files/upload` validates the name and size, stores the original in Blob Storage, writes a `document` record to Cosmos DB, then extracts text in the background (Document Intelligence for PDF, `python-docx` for DOCX, UTF-8 for text) and stores the extracted markdown next to the original. Status moves `pending` → `processing` → `completed` or `failed`.
+2. **Start**: `POST /api/research/start` authenticates the caller, validates the request (mode, depth, topic, session, model, selected documents), creates the session and run records and schedules the run in the background.
+3. **Run** (one engine per mode):
+   - `workflow` / `maf-workflow`: the GA graph. The planner returns research areas; three researchers fan out, each running several queries against the optional web fallback and the document context and extracting source-linked findings; the synthesizer fans in and drafts the report; the reviewer edits it; the summarizer writes the executive summary and the final output is assembled with its sources.
+   - `code`: sequential planning, concurrent per-area research, sequential synthesis, validation and summarization; deeper depths add refinement, gap analysis, multi-perspective analysis and a fact-check assessment.
+   A run with no evidence (no documents and no web fallback) fails immediately with an explicit reason; a run never answers from model memory alone.
+4. **Report**: progress is stored in memory for the monitor and broadcast to WebSocket clients of that execution; the final report, summary, sources and metadata are persisted to the run record.
+5. **Export**: `POST /api/export/{format}` renders the caller's report; the temporary file is deleted after it is sent.
 
-```
-App
-├── Header
-│   ├── Logo
-│   ├── Title
-│   └── Status Badges
-│
-├── Navigation Tabs
-│   ├── New Research
-│   ├── Workflow Configuration
-│   └── Execution Monitor
-│
-├── Main Content (conditional)
-│   │
-│   ├─ [New Research Tab]
-│   │   ├── Dashboard
-│   │   │   ├── System Status Card
-│   │   │   ├── Running Count Card
-│   │   │   ├── Completed Count Card
-│   │   │   └── Failed Count Card
-│   │   │
-│   │   └── ResearchForm
-│   │       ├── Topic Input
-│   │       ├── Depth Selector
-│   │       ├── Options Grid
-│   │       └── Submit Button
-│   │
-│   ├─ [Workflow Tab]
-│   │   └── WorkflowVisualization
-│   │       ├── Workflow Info Header
-│   │       ├── React Flow Graph
-│   │       ├── Variables Panel
-│   │       └── Tasks Panel
-│   │
-│   └─ [Monitor Tab]
-│       └── ExecutionMonitor
-│           ├── Status Header
-│           ├── Progress Bar
-│           ├── Current Task Indicator
-│           ├── Completed Tasks List
-│           ├── Failed Tasks List
-│           ├── Results Viewer
-│           └── Event Log
-│
-└── Footer
-    └── Credits
-```
+## Identity and authorization
 
-This architecture provides a **complete, scalable** foundation for building multi-agent applications with lightweight Microsoft Agent Framework utilities! 🚀
+- Every route except `/health` authenticates a Microsoft Entra bearer token through `accelerator_common.identity` (`AZURE_TENANT_ID`, `AUTH_AUDIENCES`). `x-ms-client-principal` headers are never trusted.
+- Sessions, runs, documents, status, stream and export are scoped to the authenticated user; foreign resources answer `404`/`403`.
+- Outside local development a missing token is `401`. The fixed sample user exists only when `ENVIRONMENT=development`, `ALLOW_DEV_SAMPLE_USER=true` and `OBS_ENVIRONMENT=local` are all set.
+- Browsers cannot add an `Authorization` header to a WebSocket, so the WebSocket is only usable with a non-browser client or local development; the SPA's REST polling covers the monitor. A deployed browser client needs MSAL (or an auth proxy) and a WebSocket ticket scheme; this is outstanding.
+
+## Persistence
+
+| Store | Contents | Notes |
+| --- | --- | --- |
+| Cosmos DB `accelerator_state` / `deep_research_sessions` (partition key `/session_id`) | `session`, `research_run`, `document` records | Provisioned by infrastructure; the app never creates databases or containers. Defaults can be overridden with `DEEP_RESEARCH_STATE_DATABASE` / `DEEP_RESEARCH_STATE_CONTAINER`. |
+| Optional legacy Cosmos location (`COSMOS_DB_DATABASE` + `COSMOS_DB_CONTAINER`) | Earlier sessions and runs | Read-only fallback; never written; legacy checkpoints are never loaded. |
+| Blob Storage container `research-documents` | `{session_id}/{file_id}{ext}` and `{session_id}/{file_id}.extracted.md` | Pre-existing container; access by managed identity. |
+| Process memory | `active_executions` | Progress of in-flight runs. A restart loses it; runs in flight at that moment stay `pending`/`running` in Cosmos until durable checkpointing (P03) exists. |
+
+## Model access
+
+`ResearchRuntime` builds GA `Agent` instances through `FoundryRuntimeFactory` with `via_apim=True`: the factory authenticates with the Entra credential, routes through the APIM gateway, sets `x-model-role` and defaults to stateless requests (`store=False`). The UI's "model" choice is a deployment alias mapped to a model **role** (planner, specialist, synthesizer, fast, router); `GET /api/models/*` lists the aliases from the accelerator catalogue. Reasoning-class models receive no `temperature`, and token limits are floored by the shared rule.
+
+## Telemetry and privacy
+
+- Telemetry uses the shared initialiser (`accelerator_common.observability`). Content capture is forced off outside `OBS_ENVIRONMENT=local`.
+- Logs carry ids, counts, durations and exception **types** only: never the topic, queries, document names or text, URL queries, model output or upstream error bodies.
+- The text of uploaded documents and the user's topic **are** sent to the model (that is the product), through the gateway, so selecting a document is consent to that use.
+- Known privacy gaps tracked for later gates: Starlette spools multipart uploads and the export service writes a transient file in the OS temp directory (no local-disk guarantee yet); there is no 24-hour purge of uploaded documents; `backend/data/` still contains sample data committed before the migration.
+
+## Out of scope for this migration
+
+The checkpoint/human-in-the-loop graph (P03), IQ knowledge/web adapters replacing the Tavily fallback (P04), shared telemetry cleanup (P02-T05), container build and deployment wiring (P02-T06) and evaluation are not part of this change.

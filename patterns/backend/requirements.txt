@@ -1,34 +1,17 @@
-# Microsoft Agent Framework - Multi-Agent Orchestration Patterns
-# Core Agent Framework packages
-agent-framework
-agent-framework-azure-ai
+# Agent Patterns backend - GA Microsoft Agent Framework on the shared accelerator_common foundation.
+#
+# Install from THIS directory (patterns/backend) so the relative path below resolves:
+#     pip install -r requirements.txt            # add: -c ../../constraints-maf128.txt to freeze verified versions
+# accelerator_common pins agent-framework-core / -foundry / -orchestrations / -openai, azure-ai-projects, openai,
+# azure-identity, azure-cosmos, azure-monitor-opentelemetry and the OTel instrumentation centrally.
+# The bare `agent-framework` meta-package (agent-framework-core[all]) is intentionally NOT used.
+../../accelerator_common
 
-azure-identity
-azure-ai-documentintelligence  # Document Intelligence SDK
-azure-storage-blob
-azure-cosmos
+# Web API
+fastapi>=0.115.0,<1
+uvicorn[standard]>=0.32.0,<1
+python-multipart>=0.0.12,<1
+aiohttp>=3.10.0,<4
+python-dotenv>=1.0.1,<2
 
-# Azure dependencies  
-azure-identity
-azure-ai-inference
-azure-ai-projects
-azure-ai-agents
-
-# Web API dependencies
-fastapi
-uvicorn[standard]
-python-multipart
-aiohttp
-
-# Utility dependencies
-python-dotenv>=1.0.0
-pydantic>=2.0.0
-
-# Web UI dependencies
-streamlit>=1.28.0
-plotly>=5.17.0
-pandas>=2.1.0
-
-# Development dependencies
-pytest>=7.0.0
-pytest-asyncio>=0.21.0
+# Tests (optional):  pip install "pytest>=8.3,<9" "pytest-asyncio>=0.24"

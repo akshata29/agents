@@ -1,293 +1,274 @@
-"""
-Financial Modeling Prep (FMP) API Utilities
+"""Financial Modeling Prep's current stable financial-data API."""
 
-Helper functions to fetch financial data from FMP API.
-"""
+from __future__ import annotations
 
-import os
-import requests
+import json
+import math
+from typing import Any
+
 import pandas as pd
-from datetime import datetime, timedelta
-from typing import Annotated, Optional
+import requests
 import structlog
 
 logger = structlog.get_logger(__name__)
 
 
+class FMPProviderError(RuntimeError):
+    """A provider failure whose message never includes the API key or response body."""
+
+    def __init__(self, endpoint: str, status_code: int | None = None) -> None:
+        self.endpoint = endpoint
+        self.status_code = status_code
+        status = f" (HTTP {status_code})" if status_code is not None else ""
+        super().__init__(f"FMP {endpoint} is unavailable{status}")
+
+
+def _number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
 class FMPUtils:
-    """Financial Modeling Prep API utilities."""
-    
+    """Fetch real FMP data without putting credentials in errors or log messages."""
+
     def __init__(self, api_key: str):
-        """Initialize with API key."""
         self.api_key = api_key
-        self.base_url = "https://financialmodelingprep.com/api/v3"
-    
+        self.base_url = "https://financialmodelingprep.com/stable"
+
+    def _get_json(self, endpoint: str, **parameters: Any) -> Any:
+        params = {**parameters, "apikey": self.api_key}
+        try:
+            response = requests.get(f"{self.base_url}/{endpoint}", params=params, timeout=15)
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            logger.warning("FMP request failed", endpoint=endpoint, status_code=status, error_type=type(exc).__name__)
+            raise FMPProviderError(endpoint, status) from None
+
+    def _rows(self, endpoint: str, **parameters: Any) -> list[dict[str, Any]]:
+        payload = self._get_json(endpoint, **parameters)
+        if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
+            raise FMPProviderError(endpoint)
+        return payload
+
     def get_company_profile(self, ticker_symbol: str) -> str:
-        """Get company profile information."""
-        url = f"{self.base_url}/profile/{ticker_symbol}?apikey={self.api_key}"
-        
-        try:
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-            
-            if not data or len(data) == 0:
-                return f"No profile found for {ticker_symbol}"
-            
-            company = data[0]
-            formatted_str = (
-                f"[Company Introduction]:\n\n"
-                f"{company.get('companyName', ticker_symbol)} is a leading entity in the {company.get('sector', 'N/A')} sector. "
-                f"Incorporated and publicly traded since {company.get('ipoDate', 'N/A')}, the company has established its reputation as "
-                f"one of the key players in the market. As of today, {company.get('companyName', ticker_symbol)} has a market capitalization "
-                f"of {company.get('mktCap', 0) / 1e9:.2f}B in {company.get('currency', 'USD')}.\n\n"
-                f"{company.get('companyName', ticker_symbol)} operates primarily in {company.get('country', 'N/A')}, "
-                f"trading under the ticker {company.get('symbol', ticker_symbol)} on the {company.get('exchange', 'N/A')}. "
-                f"As a dominant force in the {company.get('industry', 'N/A')} space, the company continues to innovate and drive "
-                f"progress within the industry. The detailed description of the company's business and products: {company.get('description', 'N/A')}"
-            )
-            
-            return formatted_str
-            
-        except Exception as e:
-            logger.error(f"Error fetching company profile", ticker=ticker_symbol, error=str(e))
-            return f"Error fetching company profile: {str(e)}"
-    
+        """Return only fields actually supplied by the company-profile endpoint."""
+        profiles = self._rows("profile", symbol=ticker_symbol)
+        if not profiles:
+            return ""
+        profile = profiles[0]
+        fields = (
+            ("Company", profile.get("companyName")),
+            ("Ticker", profile.get("symbol")),
+            ("Sector", profile.get("sector")),
+            ("Industry", profile.get("industry")),
+            ("Country", profile.get("country")),
+            ("Exchange", profile.get("exchange")),
+            ("IPO date", profile.get("ipoDate")),
+            ("Market capitalization", profile.get("marketCap", profile.get("mktCap"))),
+            ("Currency", profile.get("currency")),
+            ("Description", profile.get("description")),
+        )
+        return "\n".join(f"{label}: {value}" for label, value in fields if value is not None and value != "")
+
+    def get_statements(self, ticker_symbol: str, years: int = 5) -> dict[str, Any]:
+        """Return annual statement rows and current profile facts."""
+        result: dict[str, Any] = {}
+        for key, endpoint in (
+            ("income", "income-statement"),
+            ("balance", "balance-sheet-statement"),
+            ("cash_flow", "cash-flow-statement"),
+        ):
+            result[key] = self._rows(endpoint, symbol=ticker_symbol, period="annual", limit=years)
+        profiles = self._rows("profile", symbol=ticker_symbol)
+        profile = profiles[0] if profiles else {}
+        result.update(
+            sector=profile.get("sector"),
+            industry=profile.get("industry"),
+            sic_code=profile.get("sicCode") or profile.get("sic"),
+            market_cap=profile.get("marketCap", profile.get("mktCap")),
+            market_cap_currency=profile.get("currency"),
+        )
+        return result
+
     def get_financial_metrics(self, ticker_symbol: str, years: int = 4) -> pd.DataFrame:
-        """Get financial metrics for the last N years."""
-        df = pd.DataFrame()
-        
-        try:
-            income_url = f"{self.base_url}/income-statement/{ticker_symbol}?limit={years}&apikey={self.api_key}"
-            ratios_url = f"{self.base_url}/ratios/{ticker_symbol}?limit={years}&apikey={self.api_key}"
-            metrics_url = f"{self.base_url}/key-metrics/{ticker_symbol}?limit={years}&apikey={self.api_key}"
-            
-            income_data = requests.get(income_url, timeout=10).json()
-            ratios_data = requests.get(ratios_url, timeout=10).json()
-            metrics_data = requests.get(metrics_url, timeout=10).json()
-            
-            for year_offset in range(min(years, len(income_data))):
-                year = income_data[year_offset]["date"][:4]
-                metrics_dict = {
-                    "Revenue": round(income_data[year_offset]["revenue"] / 1e6),
-                    "Gross Margin": round(income_data[year_offset]["grossProfit"] / income_data[year_offset]["revenue"], 2),
-                    "EBITDA": round(income_data[year_offset]["ebitda"] / 1e6),
-                    "Net Income": round(income_data[year_offset]["netIncome"] / 1e6),
-                    "EPS": round(income_data[year_offset]["eps"], 2),
-                    "PE Ratio": round(ratios_data[year_offset]["priceEarningsRatio"], 2),
-                    "PB Ratio": round(metrics_data[year_offset]["pbRatio"], 2),
-                }
-                df[year] = pd.Series(metrics_dict)
-            
-            df = df.sort_index(axis=1)
-            return df
-            
-        except Exception as e:
-            logger.error(f"Error fetching financial metrics", ticker=ticker_symbol, error=str(e))
-            return pd.DataFrame()
-    
-    def get_company_news(self, ticker_symbol: str, start_date: str, end_date: str, max_news: int = 10) -> pd.DataFrame:
-        """Get company news."""
-        url = f"{self.base_url}/stock_news?tickers={ticker_symbol}&apikey={self.api_key}"
-        
-        try:
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-            
-            if not data:
-                return pd.DataFrame()
-            
-            news = [
+        """Return a date-aligned summary; unavailable figures remain missing."""
+        income = self._rows("income-statement", symbol=ticker_symbol, period="annual", limit=years)
+        ratios = self._rows("ratios", symbol=ticker_symbol, period="annual", limit=years)
+        ratios_by_date = {row.get("date"): row for row in ratios if row.get("date")}
+        columns: dict[str, dict[str, Any]] = {}
+        for row in income:
+            date = str(row.get("date") or "")
+            if not date:
+                continue
+            ratio = ratios_by_date.get(date, {})
+            revenue = _number(row.get("revenue"))
+            gross_profit = _number(row.get("grossProfit"))
+            ebitda = _number(row.get("ebitda"))
+            net_income = _number(row.get("netIncome"))
+            columns[date[:4]] = {
+                "Reporting Currency": row.get("reportedCurrency"),
+                "Revenue": round(revenue / 1e6) if revenue is not None else None,
+                "Gross Margin": round(gross_profit / revenue, 2)
+                if gross_profit is not None and revenue not in (None, 0) else None,
+                "EBITDA": round(ebitda / 1e6) if ebitda is not None else None,
+                "Net Income": round(net_income / 1e6) if net_income is not None else None,
+                "EPS": _number(row.get("eps")),
+                "PE Ratio": _number(ratio.get("priceToEarningsRatio")),
+                "PB Ratio": _number(ratio.get("priceToBookRatio")),
+            }
+        return pd.DataFrame(columns).sort_index(axis=1)
+
+    def get_company_news(
+        self, ticker_symbol: str, start_date: str, end_date: str, max_news: int = 10
+    ) -> pd.DataFrame:
+        rows = self._rows(
+            "news/stock",
+            symbols=ticker_symbol,
+            **{"from": start_date, "to": end_date, "limit": max_news},
+        )
+        return pd.DataFrame(
+            [
                 {
-                    "date": n.get("publishedDate", ""),
-                    "headline": n.get("title", ""),
-                    "summary": n.get("text", "")[:200]  # Truncate summary
+                    "date": row.get("publishedDate"),
+                    "headline": row.get("title"),
+                    "summary": (row.get("text") or "")[:200],
+                    "url": row.get("url"),
                 }
-                for n in data[:max_news]
+                for row in rows[:max_news]
             ]
-            
-            return pd.DataFrame(news)
-            
-        except Exception as e:
-            logger.error(f"Error fetching company news", ticker=ticker_symbol, error=str(e))
-            return pd.DataFrame()
-    
-    def get_earning_calls(self, ticker_symbol: str, year: str = "latest") -> str:
-        """Get earning call transcripts."""
-        try:
-            if year is None or year == "latest":
-                year = datetime.now().year
-                if datetime.now().month < 3:
-                    year = int(year) - 1
-            
-            url = f"https://financialmodelingprep.com/api/v4/batch_earning_call_transcript/{ticker_symbol}?year={year}&apikey={self.api_key}"
-            
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-            
-            if not data or len(data) == 0:
-                return f"No earning call transcripts found for {ticker_symbol} in {year}"
-            
-            # Return the most recent transcript
-            transcript = data[0].get('content', '')
-            return transcript
-            
-        except Exception as e:
-            logger.error(f"Error fetching earning calls", ticker=ticker_symbol, year=year, error=str(e))
-            return f"Error fetching earning calls: {str(e)}"
-    
-    def get_ratings(self, ticker_symbol: str) -> dict:
-        """Get analyst ratings and recommendations."""
-        url = f"{self.base_url}/rating/{ticker_symbol}?apikey={self.api_key}"
-        
-        try:
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-            
-            if not data or len(data) == 0:
-                return {"error": f"No ratings found for {ticker_symbol}"}
-            
-            # Get most recent rating
-            rating = data[0]
-            return {
-                "symbol": rating.get("symbol", ticker_symbol),
-                "date": rating.get("date", ""),
-                "rating": rating.get("rating", "N/A"),
-                "ratingScore": rating.get("ratingScore", 0),
-                "ratingRecommendation": rating.get("ratingRecommendation", "N/A"),
-                "ratingDetailsDCFScore": rating.get("ratingDetailsDCFScore", 0),
-                "ratingDetailsDCFRecommendation": rating.get("ratingDetailsDCFRecommendation", "N/A"),
-                "ratingDetailsROEScore": rating.get("ratingDetailsROEScore", 0),
-                "ratingDetailsROERecommendation": rating.get("ratingDetailsROERecommendation", "N/A"),
-                "ratingDetailsROAScore": rating.get("ratingDetailsROAScore", 0),
-                "ratingDetailsROARecommendation": rating.get("ratingDetailsROARecommendation", "N/A"),
-                "ratingDetailsDEScore": rating.get("ratingDetailsDEScore", 0),
-                "ratingDetailsDERecommendation": rating.get("ratingDetailsDERecommendation", "N/A"),
-                "ratingDetailsPEScore": rating.get("ratingDetailsPEScore", 0),
-                "ratingDetailsPERecommendation": rating.get("ratingDetailsPERecommendation", "N/A"),
-                "ratingDetailsPBScore": rating.get("ratingDetailsPBScore", 0),
-                "ratingDetailsPBRecommendation": rating.get("ratingDetailsPBRecommendation", "N/A")
-            }
-            
-        except Exception as e:
-            logger.error(f"Error fetching ratings", ticker=ticker_symbol, error=str(e))
-            return {"error": f"Error fetching ratings: {str(e)}"}
-    
-    def get_financial_scores(self, ticker_symbol: str) -> list:
-        """Get financial scores including Altman Z-Score and Piotroski F-Score."""
-        url = f"{self.base_url}/score?symbol={ticker_symbol}&apikey={self.api_key}"
-        
-        try:
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-            
-            if not data or len(data) == 0:
-                return []
-            
-            scores = []
-            for score_data in data[:5]:  # Get up to 5 years
-                scores.append({
-                    "symbol": score_data.get("symbol", ticker_symbol),
-                    "date": score_data.get("date", ""),
-                    "altmanZScore": score_data.get("altmanZScore", 0),
-                    "piotroskiScore": score_data.get("piotroskiScore", 0),
-                    "workingCapital": score_data.get("workingCapital", 0),
-                    "totalAssets": score_data.get("totalAssets", 0),
-                    "retainedEarnings": score_data.get("retainedEarnings", 0),
-                    "ebit": score_data.get("ebit", 0),
-                    "marketCap": score_data.get("marketCap", 0),
-                    "totalLiabilities": score_data.get("totalLiabilities", 0),
-                    "revenue": score_data.get("revenue", 0)
-                })
-            
-            return scores
-            
-        except Exception as e:
-            logger.error(f"Error fetching financial scores", ticker=ticker_symbol, error=str(e))
-            return []
-    
-    def get_sec_report(self, ticker_symbol: str, year: str = "latest", report_type: str = "10-K") -> dict:
-        """
-        Get SEC filing report (10-K or 10-Q) for a company.
-        
-        Args:
-            ticker_symbol: Stock ticker symbol
-            year: Year for the report (or "latest")
-            report_type: Type of SEC report ("10-K" for annual, "10-Q" for quarterly)
-            
-        Returns:
-            Dictionary with SEC filing data including sections
-        """
-        try:
-            if year is None or year == "latest":
-                year = datetime.now().year
-            
-            # FMP API endpoint for SEC filings
-            url = f"{self.base_url}/sec_filings/{ticker_symbol}?type={report_type}&page=0&apikey={self.api_key}"
-            
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-            
-            if not data or len(data) == 0:
-                logger.warning(f"No SEC {report_type} filings found for {ticker_symbol}")
-                return {
-                    "ticker": ticker_symbol,
-                    "year": year,
-                    "type": report_type,
-                    "error": f"No {report_type} filings found"
-                }
-            
-            # Find the most recent filing for the requested year
-            target_filing = None
-            for filing in data:
-                filing_date = filing.get("fillingDate", "")
-                if str(year) in filing_date or year == datetime.now().year:
-                    target_filing = filing
-                    break
-            
-            if not target_filing:
-                target_filing = data[0]  # Use most recent if year not found
-            
-            # Get the filing URL and extract content
-            filing_url = target_filing.get("finalLink", "")
-            filing_date = target_filing.get("fillingDate", "")
-            accepted_date = target_filing.get("acceptedDate", "")
-            
-            logger.info(
-                f"SEC filing found for {ticker_symbol}",
-                type=report_type,
-                filing_date=filing_date,
-                url=filing_url
+        )
+
+    def get_earning_calls(self, ticker_symbol: str, year: str = "latest", quarter: Any = None) -> str:
+        """Retrieve an actual transcript for the latest available requested fiscal period."""
+        dates = self._rows("earning-call-transcript-dates", symbol=ticker_symbol)
+        candidates: list[tuple[int, int]] = []
+        requested_quarter = str(quarter).upper().removeprefix("Q") if quarter is not None else None
+        for row in dates:
+            try:
+                fiscal_year = int(row.get("year") or row.get("fiscalYear"))
+                quarter_number = int(str(row.get("quarter") or row.get("period")).upper().removeprefix("Q"))
+            except (TypeError, ValueError):
+                continue
+            if (
+                1 <= quarter_number <= 4
+                and (year in (None, "latest") or str(fiscal_year) == str(year))
+                and (requested_quarter is None or str(quarter_number) == requested_quarter)
+            ):
+                candidates.append((fiscal_year, quarter_number))
+        if not candidates:
+            return ""
+        fiscal_year, quarter = max(candidates)
+        transcripts = self._rows(
+            "earning-call-transcript", symbol=ticker_symbol, year=fiscal_year, quarter=quarter
+        )
+        return str(transcripts[0].get("content") or "") if transcripts else ""
+
+    def get_ratings(self, ticker_symbol: str) -> dict[str, Any]:
+        rows = self._rows("ratings-snapshot", symbol=ticker_symbol)
+        if not rows:
+            return {}
+        row = rows[0]
+        return {
+            "symbol": row.get("symbol"),
+            "rating": row.get("rating"),
+            "ratingScore": row.get("overallScore"),
+            "ratingDetailsDCFScore": row.get("discountedCashFlowScore"),
+            "ratingDetailsROEScore": row.get("returnOnEquityScore"),
+            "ratingDetailsROAScore": row.get("returnOnAssetsScore"),
+            "ratingDetailsDEScore": row.get("debtToEquityScore"),
+            "ratingDetailsPEScore": row.get("priceToEarningsScore"),
+            "ratingDetailsPBScore": row.get("priceToBookScore"),
+        }
+
+    def get_financial_scores(self, ticker_symbol: str) -> list[dict[str, Any]]:
+        return self._rows("financial-scores", symbol=ticker_symbol)
+
+    def get_sec_report(
+        self, ticker_symbol: str, year: str = "latest", report_type: str = "10-K", quarter: Any = None
+    ) -> dict[str, Any]:
+        """Fetch bounded, real structured filing sections, never metadata alone."""
+        if report_type not in {"10-K", "10-Q"}:
+            return {"error": "Only 10-K and 10-Q structured filings are supported"}
+        if year not in (None, "latest") and (not str(year).isdigit() or len(str(year)) != 4):
+            return {"error": "A four-digit fiscal year or latest is required"}
+
+        requested_quarter = str(quarter).upper().removeprefix("Q") if quarter is not None else None
+        if requested_quarter and (report_type != "10-Q" or requested_quarter not in {"1", "2", "3"}):
+            return {"error": "A 10-Q quarter must be Q1, Q2, or Q3"}
+
+        statement: dict[str, Any] = {}
+        report: Any = None
+        if year not in (None, "latest"):
+            fiscal_year = str(year)
+            candidates = (
+                ["FY"] if report_type == "10-K"
+                else [f"Q{requested_quarter}"] if requested_quarter
+                else ["Q3", "Q2", "Q1"]
             )
-            
-            # Return structured filing data
-            result = {
-                "ticker": ticker_symbol,
-                "type": report_type,
-                "filing_date": filing_date,
-                "accepted_date": accepted_date,
-                "url": filing_url,
-                "cik": target_filing.get("cik", ""),
-                "form_type": target_filing.get("type", report_type),
-                "raw_data": target_filing
-            }
-            
-            # Try to fetch additional details if available
-            if filing_url:
-                result["link"] = filing_url
-            
-            return result
-            
-        except Exception as e:
-            logger.error(f"Error fetching SEC report", ticker=ticker_symbol, year=year, error=str(e))
-            return {
-                "ticker": ticker_symbol,
-                "year": year,
-                "type": report_type,
-                "error": str(e)
-            }
+            period = candidates[0]
+            for candidate in candidates:
+                report = self._get_json(
+                    "financial-reports-json", symbol=ticker_symbol, year=fiscal_year, period=candidate
+                )
+                if isinstance(report, dict) and report:
+                    period = candidate
+                    break
+        else:
+            period_kind = "annual" if report_type == "10-K" else "quarter"
+            statements = self._rows("income-statement", symbol=ticker_symbol, period=period_kind, limit=5)
+            periods = []
+            for row in statements:
+                fiscal_year = str(row.get("fiscalYear") or "")
+                period = str(row.get("period") or "")
+                valid_period = period == "FY" if report_type == "10-K" else period in {"Q1", "Q2", "Q3"}
+                if fiscal_year.isdigit() and valid_period and (
+                    not requested_quarter or period == f"Q{requested_quarter}"
+                ):
+                    periods.append((fiscal_year, period, row))
+            if not periods:
+                return {"error": f"No {report_type} financial report was returned for the requested period"}
+            fiscal_year, period, statement = max(periods, key=lambda item: (item[0], item[1]))
+            report = self._get_json(
+                "financial-reports-json", symbol=ticker_symbol, year=fiscal_year, period=period
+            )
+        if not isinstance(report, dict):
+            raise FMPProviderError("financial-reports-json")
+
+        excerpt: dict[str, list[Any]] = {}
+        remaining = 40000
+        truncated = False
+        for term in ("DOCUMENT AND ENTITY", "INCOME STATEMENTS", "BALANCE SHEETS", "CASH FLOWS", "RISK", "BUSINESS"):
+            for name, rows in report.items():
+                if term not in name.upper() or name in excerpt or not isinstance(rows, list):
+                    continue
+                selected = []
+                for row in rows:
+                    size = len(json.dumps(row, ensure_ascii=False, default=str))
+                    if size > remaining:
+                        truncated = True
+                        continue
+                    selected.append(row)
+                    remaining -= size
+                if selected:
+                    excerpt[name] = selected
+        if not excerpt:
+            return {"error": "The provider returned no usable structured filing sections"}
+        return {
+            "ticker": ticker_symbol,
+            "type": report_type,
+            "fiscal_year": fiscal_year,
+            "period": period,
+            "filing_date": statement.get("filingDate"),
+            "accepted_date": statement.get("acceptedDate"),
+            "cik": statement.get("cik"),
+            "source": "FMP structured SEC financial report",
+            "filing_content": excerpt,
+            "excerpt_truncated": truncated,
+        }

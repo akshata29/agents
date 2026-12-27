@@ -26,7 +26,7 @@ interface TaskInjectionProps {
 interface InjectionResponse {
   success: boolean;
   message: string;
-  action: 'added' | 'duplicate' | 'unsupported' | 'clarification_needed';
+  action: 'added' | 'duplicate' | 'unsupported' | 'clarification_needed' | 'error';
   inserted_at?: number;
   new_step_id?: string;
   suggestions?: string[];

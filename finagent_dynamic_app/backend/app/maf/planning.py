@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
 
 import structlog
 
-from agent_framework import AgentRunResponse, ChatAgent, ChatMessage, Role, TextContent
+from agent_framework import Agent, AgentResponse, Message
 
 logger = structlog.get_logger(__name__)
 
@@ -43,7 +45,7 @@ class MAFDynamicPlanner:
 
     def __init__(
         self,
-        planner_agent: ChatAgent,
+        planner_agent: Agent,
         *,
         planning_rules: Optional[str] = None,
     ) -> None:
@@ -62,26 +64,14 @@ class MAFDynamicPlanner:
     ) -> List[PlanStep]:
         """Create a structured plan using the underlying chat agent."""
         prompt = self._build_prompt(objective, files_info, summary_type, persona, ticker)
-        logger.debug("Generating plan with financial MAF planner", objective_preview=objective[:80])
-
-        logger.info(
-            "[AGENT_CREATION_DEBUG] About to call planner_agent.run()",
-            agent_name=self._planner_agent.name,
-            agent_has_id=hasattr(self._planner_agent, 'id') and self._planner_agent.id is not None,
-            agent_id=getattr(self._planner_agent, 'id', None),
-            agent_has_chat_client=hasattr(self._planner_agent, 'chat_client') and self._planner_agent.chat_client is not None,
-            chat_client_has_agent_id=hasattr(self._planner_agent.chat_client, 'agent_id') if hasattr(self._planner_agent, 'chat_client') else False,
-            chat_client_agent_id=getattr(self._planner_agent.chat_client, 'agent_id', None) if hasattr(self._planner_agent, 'chat_client') else None,
-            chat_client_agent_name=getattr(self._planner_agent.chat_client, 'agent_name', None) if hasattr(self._planner_agent, 'chat_client') else None
-        )
+        logger.debug("Generating plan with financial MAF planner", objective_length=len(objective))
 
         response = await self._planner_agent.run(
             messages=[
-                ChatMessage(role=Role.USER, contents=[TextContent(text=prompt)]),
+                Message("user", [prompt]),
             ]
         )
         
-        logger.info("[AGENT_CREATION_DEBUG] planner_agent.run() completed")
 
         plan_text = self._extract_text(response)
         steps = self.parse_plan_text(
@@ -136,11 +126,11 @@ class MAFDynamicPlanner:
         )
 
     @staticmethod
-    def _extract_text(response: AgentRunResponse) -> str:
+    def _extract_text(response: AgentResponse) -> str:
         if not response or not response.messages:
             raise PlanParsingError("Planner returned empty response")
         last_message = response.messages[-1]
-        if isinstance(last_message, ChatMessage):
+        if isinstance(last_message, Message):
             return last_message.text or ""
         return str(last_message)
 
@@ -160,16 +150,18 @@ class MAFDynamicPlanner:
             raise PlanParsingError("Planner returned empty plan text")
 
         plan_section = cls._extract_plan_section(plan_text)
-        step_lines = [line for line in plan_section.splitlines() if line.strip().startswith("Step")]
+        step_lines = [line.strip() for line in plan_section.splitlines() if line.strip()]
         if not step_lines:
             raise PlanParsingError("No plan steps found in planner response")
+        if any(not re.match(r"^Step\s+\d+\s*:", line, re.IGNORECASE) for line in step_lines):
+            raise PlanParsingError("Planner returned unexpected text; refusing a partial plan")
 
         steps: List[PlanStep] = []
-        for raw_line in step_lines:
+        for line_number, raw_line in enumerate(step_lines, start=1):
             parsed = cls._parse_step_line(raw_line)
             if parsed is None:
-                logger.warning("Skipping unparsable plan line", line=raw_line)
-                continue
+                logger.error("Planner returned an invalid step", step_line=line_number)
+                raise PlanParsingError(f"Planner step line {line_number} is invalid; refusing a partial plan")
 
             order, action, agent, tool, parameters = parsed
             parameters = cls._enrich_parameters(
@@ -191,20 +183,17 @@ class MAFDynamicPlanner:
 
     @staticmethod
     def _extract_plan_section(plan_text: str) -> str:
-        upper = plan_text.upper()
-        if "FINAL ANSWER:" in upper:
-            return plan_text.split("FINAL ANSWER:")[-1].strip()
-        return plan_text.strip()
+        return re.split(r"FINAL ANSWER:", plan_text, flags=re.IGNORECASE)[-1].strip()
 
     @staticmethod
     def _parse_step_line(line: str) -> Optional[tuple[int, str, str, str, Dict[str, Any]]]:
         pattern = (
-            r"Step\s+(?P<order>\d+):\s*(?P<action>.+?)\.\s*"
+            r"Step\s+(?P<order>\d+):\s*(?P<action>.+?)\.[\"']?\s*"
             r"Agent:\s*(?P<agent>[\w_]+)\.\s*"
             r"Tool:\s*(?P<tool>[\w_]+)"
-            r"(?:\.\s*Parameters:\s*\{(?P<params>[^}]*)\})?"
+            r"\.(?:\s*Parameters:\s*\{(?P<params>[^}]*)\}\.?)?\s*$"
         )
-        match = re.search(pattern, line)
+        match = re.fullmatch(pattern, line, re.IGNORECASE)
         if not match:
             return None
 
@@ -221,10 +210,25 @@ class MAFDynamicPlanner:
         if not raw_params:
             return {}
 
-        parsed: Dict[str, Any] = {}
-        pair_pattern = re.compile(r"(?P<key>[\w_]+)\s*:\s*(?P<value>\[[^\]]*\]|[^,]+)")
+        for parser in (json.loads, ast.literal_eval):
+            try:
+                parsed_object = parser("{" + raw_params + "}")
+            except (ValueError, SyntaxError):
+                continue
+            if isinstance(parsed_object, dict) and all(isinstance(key, str) for key in parsed_object):
+                return parsed_object
+            raise PlanParsingError("Planner returned invalid parameters; refusing a partial plan")
 
-        for match in pair_pattern.finditer(raw_params):
+        parsed: Dict[str, Any] = {}
+        pair_pattern = re.compile(
+            r"""(?P<key>[\w_]+)\s*:\s*(?P<value>\[[^\]]*\]|"[^"]*"|'[^']*'|[^,]+)"""
+        )
+
+        matches = list(pair_pattern.finditer(raw_params))
+        if pair_pattern.sub("", raw_params).strip(" ,"):
+            raise PlanParsingError("Planner returned invalid parameters; refusing a partial plan")
+
+        for match in matches:
             key = match.group("key").strip()
             value = match.group("value").strip()
 
@@ -232,7 +236,10 @@ class MAFDynamicPlanner:
                 items = [item.strip().strip("'\"") for item in value[1:-1].split(",") if item.strip()]
                 parsed[key] = items
             else:
-                parsed[key] = value.strip("'\"")
+                try:
+                    parsed[key] = ast.literal_eval(value)
+                except (ValueError, SyntaxError):
+                    parsed[key] = value.strip("'\"")
 
         return parsed
 

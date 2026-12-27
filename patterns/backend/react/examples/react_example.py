@@ -10,10 +10,10 @@ import os
 import sys
 from pathlib import Path
 
-# Add parent directory to path for imports
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Add the backend directory to the path for imports
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from patterns.backend.react.react import (
+from react.react import (
     run_deep_research_orchestration,
     run_baseline_research,
     run_research_with_reviewer,
@@ -201,12 +201,12 @@ async def interactive_demo():
 async def main():
     """Main entry point."""
     # Check for required environment variables
-    if not os.getenv("AZURE_AI_PROJECT_ENDPOINT"):
-        print("ERROR: AZURE_AI_PROJECT_ENDPOINT not configured!")
-        print("Please set up your .env file with required configuration.")
-        print("\nRequired:")
+    if not (os.getenv("APIM_GATEWAY_URL") or os.getenv("AZURE_AI_PROJECT_ENDPOINT")):
+        print("ERROR: no model endpoint configured!")
+        print("Please set up your .env file with required configuration (keyless; az login).")
+        print("\nRequired (one of):")
+        print("  APIM_GATEWAY_URL=https://<apim-name>.azure-api.net  (+ APIM_AUDIENCE_SCOPE=<gateway-app-id>/.default)")
         print("  AZURE_AI_PROJECT_ENDPOINT=https://<foundry>.services.ai.azure.com/api/projects/<project>")
-        print("  AZURE_AI_MODEL_DEPLOYMENT_NAME=gpt-4o-mini")
         return
     
     # Check if running in interactive mode
